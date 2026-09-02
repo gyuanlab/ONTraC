@@ -1,5 +1,11 @@
 # Change log
 
+## [2.1.3] - XXXX-XXXX-XX
+
+Fixed:
+
+- handle None output path in `plot_niche_cluster_connectivity_bysample_from_anadata`
+
 ## [2.1.2] - 2026-July-27
 
 Changed:

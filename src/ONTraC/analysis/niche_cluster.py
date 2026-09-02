@@ -3,6 +3,8 @@
 from .utils import gini, saptial_figsize
 from .data import AnaData
 from ..log import info, warning
+
+import os
 from scipy.spatial import distance
 from matplotlib.colors import LinearSegmentedColormap, Normalize
 from matplotlib.cm import ScalarMappable
@@ -391,7 +393,7 @@ def plot_niche_cluster_connectivity_from_anadata(ana_data: AnaData) -> Optional[
     )
 
 
-def plot_niche_cluster_connectivity_bysample_from_anadata(ana_data: AnaData) -> None:
+def plot_niche_cluster_connectivity_bysample_from_anadata(ana_data: AnaData) -> Optional[List[Tuple[plt.Figure, List[plt.Axes]]]]:
     """Plot niche cluster connectivity by sample.
 
     Parameters
@@ -401,15 +403,21 @@ def plot_niche_cluster_connectivity_bysample_from_anadata(ana_data: AnaData) -> 
 
     Returns
     -------
-    None."""
+    None or List[Tuple[plt.Figure, List[plt.Axes]]]."""
 
     if ana_data.niche_cluster_connectivity is None:
         warning("No niche cluster connectivity data found. Skip niche cluster connectivity plot.")
         return None
 
-    for sample in ana_data.meta_data_df["Sample"].unique():
+    output = []
+    for sample in ana_data.meta_data_df['Sample'].unique():
 
-        niche_cluster_connectivity = np.loadtxt(f"{ana_data.options.GNN_dir}/{sample}_out_adj.csv.gz", delimiter=",")
+        out_adj_file = f'{ana_data.options.GNN_dir}/{sample}_out_adj.npy'
+        if os.path.isfile(out_adj_file):
+            niche_cluster_connectivity = np.load(out_adj_file)
+        else:
+            niche_cluster_connectivity = np.loadtxt(f'{ana_data.options.GNN_dir}/{sample}_out_adj.csv.gz',
+                                                    delimiter=',')
 
         if ana_data.cell_level_niche_cluster_assign is None:
             niche_cluster_size = np.ones(ana_data.niche_cluster_connectivity.shape[0])
@@ -418,15 +426,15 @@ def plot_niche_cluster_connectivity_bysample_from_anadata(ana_data: AnaData) -> 
                 ana_data.meta_data_df[ana_data.meta_data_df["Sample"] == sample].index
             ].sum(axis=0)
 
-        output_file_path = f"{ana_data.options.output}/{sample}_cluster_connectivity.pdf"
+        output_file_path = f'{ana_data.options.output}/{sample}_cluster_connectivity.pdf' if ana_data.options.output is not None else None
 
-        plot_niche_cluster_connectivity(
-            niche_cluster_connectivity=niche_cluster_connectivity,
-            niche_cluster_score=ana_data.niche_cluster_score,
-            niche_cluster_size=niche_cluster_size,
-            reverse=ana_data.options.reverse,
-            output_file_path=output_file_path,
-        )
+        output.append(plot_niche_cluster_connectivity(niche_cluster_connectivity=niche_cluster_connectivity,
+                                        niche_cluster_score=ana_data.niche_cluster_score,
+                                        niche_cluster_size=niche_cluster_size,
+                                        reverse=ana_data.options.reverse,
+                                        output_file_path=output_file_path))
+
+    return None if ana_data.options.output is None else output
 
 
 def plot_graph_niche_cluster_feat_similarity(
