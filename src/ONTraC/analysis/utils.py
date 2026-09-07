@@ -1,13 +1,98 @@
 """This module contains utility functions for ONTraC analysis."""
 
-from typing import Dict, List, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import matplotlib as mpl
 import numpy as np
 import pandas as pd
+from matplotlib.font_manager import FontProperties
 
 from ..log import warning
 from .data import AnaData
+
+
+def resolve_fontsize(fontsize: Optional[Union[float, str]] = None, key: str = "font.size") -> float:
+    """Resolve a font size to points.
+
+    Relative sizes (``'large'``, ``'small'``, ...) and the ``matplotlib`` defaults are resolved
+    against ``rcParams['font.size']``, so seaborn contexts (``sns.plotting_context``) are respected.
+
+    Parameters
+    ----------
+    fontsize :
+        Optional[Union[float, str]], the font size to resolve. Defaults to ``rcParams[key]``.
+    key :
+        str, the ``rcParams`` key holding the default font size.
+
+    Returns
+    -------
+    float, the font size in points."""
+
+    fontsize = mpl.rcParams[key] if fontsize is None else fontsize
+    return FontProperties(size=fontsize).get_size_in_points()
+
+
+def text_width(text: str, fontsize: Optional[Union[float, str]] = None) -> float:
+    """Estimate the rendered width of ``text`` in inches.
+
+    A rough average glyph width is enough here: it is only used to reserve figure margins for
+    labels that matplotlib lays out after the figure size is fixed.
+
+    Parameters
+    ----------
+    text :
+        str, the text to measure.
+    fontsize :
+        Optional[Union[float, str]], font size. Defaults to ``rcParams['font.size']``.
+
+    Returns
+    -------
+    float, the estimated width in inches."""
+
+    return 0.5 * resolve_fontsize(fontsize=fontsize) / 72 * len(text)
+
+
+def text_height(fontsize: Optional[Union[float, str]] = None) -> float:
+    """Return the vertical room in inches one line of text needs, leading included.
+
+    Parameters
+    ----------
+    fontsize :
+        Optional[Union[float, str]], font size. Defaults to ``rcParams['font.size']``.
+
+    Returns
+    -------
+    float, the line height in inches."""
+
+    return 1.6 * resolve_fontsize(fontsize=fontsize) / 72
+
+
+def select_and_order(items: List[str], order: Optional[List[str]] = None,
+                     item_name: Optional[str] = None) -> List[str]:
+    """Keep the entries listed in ``order``, in that order.
+
+    Parameters
+    ----------
+    items :
+        List[str], the available items.
+    order :
+        Optional[List[str]], the items to keep, in the wanted order. Defaults to all ``items`` in
+        their original order.
+    item_name :
+        Optional[str], how the items are called when warning about entries missing from ``items``.
+        No warning is given when it is None.
+
+    Returns
+    -------
+    List[str], the selected items."""
+
+    if order is None:
+        return items
+    if item_name is not None:
+        unknown = [item for item in order if item not in items]
+        if len(unknown) > 0:
+            warning(f"Unknown {item_name}(s) ignored: {unknown}.")
+    return [item for item in order if item in items]
 
 
 def saptial_figsize(sample_df, scaling_factor: Union[int, float] = 1) -> Tuple[int, int]:

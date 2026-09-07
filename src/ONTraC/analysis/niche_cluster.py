@@ -119,6 +119,31 @@ def cal_nc_order(nc_order_index: np.ndarray) -> List:
     return [f"niche cluster {i}" for i in nc_order_index]
 
 
+def cal_nc_order_from_anadata(ana_data: AnaData) -> Optional[List[str]]:
+    """Calculate the niche cluster names ordered along the niche trajectory (NT score).
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData, the data for analysis.
+
+    Returns
+    -------
+    None or List[str], the niche cluster names, e.g. ``['NicheCluster_2', 'NicheCluster_0', ...]``,
+    ordered by ascending niche cluster score."""
+
+    if ana_data.cell_level_niche_cluster_assign is None:
+        warning("No niche cluster assign data found. Niche clusters are kept in their original order.")
+        return None
+
+    nc_scores = cal_nc_scores(
+        cell_level_niche_cluster_assign=ana_data.cell_level_niche_cluster_assign,
+        reverse=ana_data.options.reverse,
+        niche_cluster_score=ana_data.niche_cluster_score,
+    )
+    return [f"NicheCluster_{index}" for index in cal_nc_order_index(nc_scores)]
+
+
 def cal_nc_feat(nc_assign: pd.DataFrame, ctc: pd.DataFrame) -> pd.DataFrame:
     """Calculate the niche cluster feature (cell type composition) matrix.
 
@@ -760,12 +785,7 @@ def plot_heatmap_niche_cluster_feat_similarity_from_anadata(ana_data: AnaData) -
     )
     niche_cluster_feat_similarity = cal_nc_feat_similarity(niche_cluster_feat)
 
-    nc_scores = cal_nc_scores(
-        cell_level_niche_cluster_assign=ana_data.cell_level_niche_cluster_assign,
-        reverse=ana_data.options.reverse,
-        niche_cluster_score=ana_data.niche_cluster_score,
-    )
-    nc_order = [f"NicheCluster_{x}" for x in nc_scores.argsort()]
+    nc_order = cal_nc_order_from_anadata(ana_data=ana_data)
 
     output_file_path = (
         f"{ana_data.options.output}/Heatmap_niche_cluster_feature_similarity.pdf"
@@ -800,12 +820,7 @@ def plot_heatmap_niche_cluster_feat_similarity_by_sample_from_anadata(ana_data: 
         warning("No cluster assignment data found. Skip niche cluster feature similarity plot.")
         return None
 
-    nc_scores = cal_nc_scores(
-        cell_level_niche_cluster_assign=ana_data.cell_level_niche_cluster_assign,
-        reverse=ana_data.options.reverse,
-        niche_cluster_score=ana_data.niche_cluster_score,
-    )
-    nc_order = [f"NicheCluster_{x}" for x in nc_scores.argsort()]
+    nc_order = cal_nc_order_from_anadata(ana_data=ana_data)
 
     for sample in ana_data.meta_data_df["Sample"].unique():
 

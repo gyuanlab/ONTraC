@@ -1,7 +1,8 @@
 """This module contains functions for cell type-based analysis."""
 
-from .utils import saptial_figsize, validate_cell_type_palette
-from .niche_cluster import cal_nc_order, cal_nc_order_index, cal_nc_scores
+from .utils import (resolve_fontsize, saptial_figsize, select_and_order, text_height, text_width,
+                    validate_cell_type_palette)
+from .niche_cluster import cal_nc_order_from_anadata
 from .data import AnaData
 from ..log import info, warning
 import seaborn as sns
@@ -281,10 +282,7 @@ def _prepare_cell_type_composition_plot_data(
         warning(f"No positive cell type composition values found. Skip {plot_name}.")
         return None
 
-    if show_categories is None:
-        shown_cell_types = valid_cell_types
-    else:
-        shown_cell_types = [cell_type for cell_type in show_categories if cell_type in valid_cell_types]
+    shown_cell_types = select_and_order(items=valid_cell_types, order=show_categories)
 
     if order is None and default_order_by == "mean_nt_score":
         shown_cell_types = sorted(
@@ -294,7 +292,7 @@ def _prepare_cell_type_composition_plot_data(
     elif order is None:
         shown_cell_types = sorted(shown_cell_types, key=lambda cell_type: data[cell_type].sum(), reverse=True)
     else:
-        shown_cell_types = [cell_type for cell_type in order if cell_type in shown_cell_types]
+        shown_cell_types = select_and_order(items=shown_cell_types, order=order)
 
     if len(shown_cell_types) == 0:
         warning(f"No cell types to show. Skip {plot_name}.")
@@ -1446,34 +1444,14 @@ def plot_cell_type_loading_in_niche_clusters_from_anadata(ana_data: AnaData) -> 
     -------
     None or Tuple[plt.Figure, plt.Axes]."""
 
-    if ana_data.cell_level_niche_cluster_assign is None:
-        warning("No niche cluster assign data found. Skip cell type loading in niche clusters.")
+    cell_type_dis_df = _cal_cell_type_dis_in_niche_clusters(ana_data=ana_data)
+    if cell_type_dis_df is None:
+        warning("Skip cell type loading in niche clusters.")
         return None
-    if ana_data.cell_type_codes is None:
-        warning("No cell type codes found. Skip cell type loading in niche clusters.")
-        return None
-
-    # calculate cell type distribution in each niche cluster
-    data_df = ana_data.meta_data_df.join(ana_data.cell_level_niche_cluster_assign)
-    t = pd.CategoricalDtype(categories=ana_data.cell_type_codes["Cell_Type"], ordered=True)
-    cell_type_one_hot = np.zeros(shape=(data_df.shape[0], ana_data.cell_type_codes.shape[0]))
-    cell_type = data_df["Cell_Type"].astype(t)
-    cell_type_one_hot[np.arange(data_df.shape[0]), cell_type.cat.codes] = 1  # N x n_cell_type
-    cell_type_dis = np.matmul(
-        data_df[ana_data.cell_level_niche_cluster_assign.columns].T, cell_type_one_hot
-    )  # n_clusters x n_cell_types
-    cell_type_dis_df = pd.DataFrame(cell_type_dis)
-    cell_type_dis_df.columns = ana_data.cell_type_codes["Cell_Type"]
     if ana_data.options.output is not None:
         cell_type_dis_df.to_csv(f"{ana_data.options.output}/cell_type_dis_in_niche_clusters.csv", index=False)
 
-    # nc_order
-    nc_scores = cal_nc_scores(
-        cell_level_niche_cluster_assign=ana_data.cell_level_niche_cluster_assign,
-        reverse=ana_data.options.reverse,
-        niche_cluster_score=ana_data.niche_cluster_score,
-    )
-    nc_order = [f"NicheCluster_{x}" for x in nc_scores.argsort()]
+    nc_order = cal_nc_order_from_anadata(ana_data=ana_data)
     cell_type_dis_df = cell_type_dis_df.loc[nc_order]
 
     return plot_cell_type_loading_in_niche_clusters(
@@ -1522,34 +1500,14 @@ def plot_cell_type_com_in_niche_clusters_from_anadata(ana_data: AnaData) -> Opti
     -------
     None or Tuple[plt.Figure, plt.Axes]."""
 
-    if ana_data.cell_level_niche_cluster_assign is None:
-        warning("No niche cluster assign data found. Skip cell type composition in niche clusters visualization.")
+    cell_type_dis_df = _cal_cell_type_dis_in_niche_clusters(ana_data=ana_data)
+    if cell_type_dis_df is None:
+        warning("Skip cell type composition in niche clusters visualization.")
         return None
-    if ana_data.cell_type_codes is None:
-        warning("No cell type codes found. Skip cell type composition in niche clusters visualization.")
-        return None
-
-    # calculate cell type distribution in each niche cluster
-    data_df = ana_data.meta_data_df.join(ana_data.cell_level_niche_cluster_assign)
-    t = pd.CategoricalDtype(categories=ana_data.cell_type_codes["Cell_Type"], ordered=True)
-    cell_type_one_hot = np.zeros(shape=(data_df.shape[0], ana_data.cell_type_codes.shape[0]))
-    cell_type = data_df["Cell_Type"].astype(t)
-    cell_type_one_hot[np.arange(data_df.shape[0]), cell_type.cat.codes] = 1  # N x n_cell_type
-    cell_type_dis = np.matmul(
-        data_df[ana_data.cell_level_niche_cluster_assign.columns].T, cell_type_one_hot
-    )  # n_clusters x n_cell_types
-    cell_type_dis_df = pd.DataFrame(cell_type_dis)
-    cell_type_dis_df.columns = ana_data.cell_type_codes["Cell_Type"]
     if ana_data.options.output is not None:
         cell_type_dis_df.to_csv(f"{ana_data.options.output}/cell_type_dis_in_niche_clusters.csv", index=False)
 
-    # nc_order
-    nc_scores = cal_nc_scores(
-        cell_level_niche_cluster_assign=ana_data.cell_level_niche_cluster_assign,
-        reverse=ana_data.options.reverse,
-        niche_cluster_score=ana_data.niche_cluster_score,
-    )
-    nc_order = [f"NicheCluster_{x.split()[-1]}" for x in cal_nc_order(cal_nc_order_index(nc_scores))]
+    nc_order = cal_nc_order_from_anadata(ana_data=ana_data)
     # cell type distribution dataframe
     cell_type_dis_df = cell_type_dis_df.loc[nc_order]
 
@@ -1599,145 +1557,20 @@ def plot_cell_type_dis_across_niche_cluster_from_anadata(ana_data: AnaData) -> O
     -------
     None or Tuple[plt.Figure, plt.Axes]."""
 
-    if ana_data.cell_level_niche_cluster_assign is None:
-        warning("No niche cluster assign data found. Skip cell type distribution across niche cluster.")
+    cell_type_dis_df = _cal_cell_type_dis_in_niche_clusters(ana_data=ana_data)
+    if cell_type_dis_df is None:
+        warning("Skip cell type distribution across niche cluster.")
         return None
-    if ana_data.cell_type_codes is None:
-        warning("No cell type codes found. Skip cell type distribution across niche cluster.")
-        return None
-
-    # calculate cell type distribution in each niche cluster
-    data_df = ana_data.meta_data_df.join(ana_data.cell_level_niche_cluster_assign)
-    t = pd.CategoricalDtype(categories=ana_data.cell_type_codes["Cell_Type"], ordered=True)
-    cell_type_one_hot = np.zeros(shape=(data_df.shape[0], ana_data.cell_type_codes.shape[0]))
-    cell_type = data_df["Cell_Type"].astype(t)
-    cell_type_one_hot[np.arange(data_df.shape[0]), cell_type.cat.codes] = 1  # N x n_cell_type
-    cell_type_dis = np.matmul(
-        data_df[ana_data.cell_level_niche_cluster_assign.columns].T, cell_type_one_hot
-    )  # n_clusters x n_cell_types
-    cell_type_dis_df = pd.DataFrame(cell_type_dis)
-    cell_type_dis_df.columns = ana_data.cell_type_codes["Cell_Type"]
     if ana_data.options.output is not None:
         cell_type_dis_df.to_csv(f"{ana_data.options.output}/cell_type_dis_in_niche_clusters.csv", index=False)
 
-    # nc_order
-    nc_scores = cal_nc_scores(
-        cell_level_niche_cluster_assign=ana_data.cell_level_niche_cluster_assign,
-        reverse=ana_data.options.reverse,
-        niche_cluster_score=ana_data.niche_cluster_score,
-    )
-    nc_order = [f"NicheCluster_{x.split()[-1]}" for x in cal_nc_order(cal_nc_order_index(nc_scores))]
+    nc_order = cal_nc_order_from_anadata(ana_data=ana_data)
     # cell type distribution dataframe
     cell_type_dis_df = cell_type_dis_df.loc[nc_order]
 
     return plot_cell_type_dis_across_niche_cluster(
         cell_type_dis_df=cell_type_dis_df, output_file_path=ana_data.options.output
     )
-
-
-def _resolve_fontsize(fontsize: Optional[Union[float, str]] = None, key: str = "font.size") -> float:
-    """Resolve a font size to points.
-
-    Relative sizes (``'large'``, ``'small'``, ...) and the ``matplotlib`` defaults are resolved
-    against ``rcParams['font.size']``, so seaborn contexts (``sns.plotting_context``) are respected.
-
-    Parameters
-    ----------
-    fontsize :
-        Optional[Union[float, str]], the font size to resolve. Defaults to ``rcParams[key]``.
-    key :
-        str, the ``rcParams`` key holding the default font size.
-
-    Returns
-    -------
-    float, the font size in points."""
-
-    fontsize = mpl.rcParams[key] if fontsize is None else fontsize
-    return mpl.font_manager.FontProperties(size=fontsize).get_size_in_points()
-
-
-def _text_width(text: str, fontsize: Optional[float] = None) -> float:
-    """Estimate the rendered width of ``text`` in inches.
-
-    A rough average glyph width is enough here: it is only used to reserve figure margins for
-    labels that matplotlib lays out after the figure size is fixed.
-
-    Parameters
-    ----------
-    text :
-        str, the text to measure.
-    fontsize :
-        Optional[float], font size in points. Defaults to ``rcParams['font.size']``.
-
-    Returns
-    -------
-    float, the estimated width in inches."""
-
-    return 0.5 * _resolve_fontsize(fontsize=fontsize) / 72 * len(text)
-
-
-def _text_height(fontsize: float) -> float:
-    """Return the vertical room in inches one line of text needs, leading included.
-
-    Parameters
-    ----------
-    fontsize :
-        float, font size in points.
-
-    Returns
-    -------
-    float, the line height in inches."""
-
-    return 1.6 * fontsize / 72
-
-
-def _select_and_order(items: List[str], order: Optional[List[str]] = None, item_name: str = "item") -> List[str]:
-    """Keep the entries listed in ``order``, in that order.
-
-    Parameters
-    ----------
-    items :
-        List[str], the available items.
-    order :
-        Optional[List[str]], the items to keep, in the wanted order. Defaults to all ``items`` in
-        their original order.
-    item_name :
-        str, how the items are called in the warning about unknown entries.
-
-    Returns
-    -------
-    List[str], the selected items."""
-
-    if order is None:
-        return items
-    unknown = [item for item in order if item not in items]
-    if len(unknown) > 0:
-        warning(f"Unknown {item_name}(s) ignored: {unknown}.")
-    return [item for item in order if item in items]
-
-
-def _nc_order_from_anadata(ana_data: AnaData) -> Optional[List[str]]:
-    """Return the niche clusters ordered along the niche trajectory (NT score).
-
-    Parameters
-    ----------
-    ana_data :
-        AnaData, the data for analysis.
-
-    Returns
-    -------
-    None or List[str], the ordered niche cluster names."""
-
-    if ana_data.cell_level_niche_cluster_assign is None:
-        warning("No niche cluster assign data found. Niche clusters are kept in their original order.")
-        return None
-
-    nc_scores = cal_nc_scores(
-        cell_level_niche_cluster_assign=ana_data.cell_level_niche_cluster_assign,
-        reverse=ana_data.options.reverse,
-        niche_cluster_score=ana_data.niche_cluster_score,
-    )
-    return [f"NicheCluster_{x.split()[-1]}" for x in cal_nc_order(cal_nc_order_index(nc_scores))]
 
 
 def _cal_cell_type_dis_in_niche_clusters(
@@ -1840,8 +1673,8 @@ def _cal_cell_type_enrichment(
     with np.errstate(divide="ignore"):  # cell types missing from a niche cluster give -inf
         log2_fold_change_df = np.log2(composition_df.div(background[valid_cell_types], axis=1))
 
-    shown_cell_types = _select_and_order(items=valid_cell_types, order=cell_type_order, item_name="cell type")
-    shown_niche_clusters = _select_and_order(
+    shown_cell_types = select_and_order(items=valid_cell_types, order=cell_type_order, item_name="cell type")
+    shown_niche_clusters = select_and_order(
         items=log2_fold_change_df.index.tolist(), order=niche_cluster_order, item_name="niche cluster"
     )
     if len(shown_cell_types) == 0 or len(shown_niche_clusters) == 0:
@@ -1925,20 +1758,20 @@ def _cell_type_enrichment_layout(
     coordinates) and the title and subtitle paddings in points (``title_pad`` and ``subtitle_pad``)."""
 
     n_rows, n_cols = len(row_labels), len(col_labels)
-    subtitle_height, title_height = _text_height(subtitle_fontsize), _text_height(title_fontsize)
-    cbar_height = _text_height(subtitle_fontsize)  # thickness of the colorbar itself
+    subtitle_height, title_height = text_height(subtitle_fontsize), text_height(title_fontsize)
+    cbar_height = text_height(subtitle_fontsize)  # thickness of the colorbar itself
     # from the heatmap upwards: subtitle, title, gap, colorbar tick labels, colorbar, colorbar label, pad
-    header_height = subtitle_height + title_height + 4 * _text_height(subtitle_fontsize) + cbar_height
-    left = _text_width(text=max(row_labels, key=len), fontsize=_resolve_fontsize(key="ytick.labelsize")) + 0.15
-    tick_fontsize = _resolve_fontsize(key="xtick.labelsize")
-    bottom = 0.5 * _text_width(  # x tick labels are rotated by 30 degrees
+    header_height = subtitle_height + title_height + 4 * text_height(subtitle_fontsize) + cbar_height
+    left = text_width(text=max(row_labels, key=len), fontsize=resolve_fontsize(key="ytick.labelsize")) + 0.15
+    tick_fontsize = resolve_fontsize(key="xtick.labelsize")
+    bottom = 0.5 * text_width(  # x tick labels are rotated by 30 degrees
         text=max(col_labels, key=len), fontsize=tick_fontsize
-    ) + 1.2 * _text_height(tick_fontsize)
+    ) + 1.2 * text_height(tick_fontsize)
     # 0.045 inch per point keeps the default 0.45 inch cell at the default 10 pt tick font
     cell_size = 0.045 * tick_fontsize if cell_size is None else cell_size
-    title_width = _text_width(text=title, fontsize=title_fontsize)
-    subtitle_width = _text_width(text=subtitle, fontsize=subtitle_fontsize)
-    cbar_label_width = _text_width(text=cbar_label, fontsize=subtitle_fontsize)
+    title_width = text_width(text=title, fontsize=title_fontsize)
+    subtitle_width = text_width(text=subtitle, fontsize=subtitle_fontsize)
+    cbar_label_width = text_width(text=cbar_label, fontsize=subtitle_fontsize)
 
     if figsize is None:
         heatmap_width, heatmap_height = cell_size * n_cols, cell_size * n_rows
@@ -1959,7 +1792,7 @@ def _cell_type_enrichment_layout(
         cbar_width = min(heatmap_width, max(cbar_label_width, 1.8))
 
     # the colorbar sits above the title, right aligned with the heatmap
-    cbar_bottom = bottom + heatmap_height + subtitle_height + title_height + 2 * _text_height(subtitle_fontsize)
+    cbar_bottom = bottom + heatmap_height + subtitle_height + title_height + 2 * text_height(subtitle_fontsize)
     return {
         "figsize": figsize,
         "heatmap_rect": [
@@ -2137,9 +1970,9 @@ def plot_cell_type_enrichment_in_niche_clusters(
             subtitle += "  Cluster size in brackets."
     cbar_label = f"depleted ←  {cbar_name}  → enriched"
 
-    title_fontsize = _resolve_fontsize(fontsize=title_fontsize, key="axes.titlesize")
-    subtitle_fontsize = 0.8 * title_fontsize if subtitle_fontsize is None else _resolve_fontsize(subtitle_fontsize)
-    annot_fontsize = subtitle_fontsize if annot_fontsize is None else _resolve_fontsize(annot_fontsize)
+    title_fontsize = resolve_fontsize(fontsize=title_fontsize, key="axes.titlesize")
+    subtitle_fontsize = 0.8 * title_fontsize if subtitle_fontsize is None else resolve_fontsize(subtitle_fontsize)
+    annot_fontsize = subtitle_fontsize if annot_fontsize is None else resolve_fontsize(annot_fontsize)
     layout = _cell_type_enrichment_layout(
         row_labels=row_labels,
         col_labels=[str(column) for column in plot_df.columns],
@@ -2299,7 +2132,7 @@ def plot_cell_type_enrichment_in_niche_clusters_from_anadata(
     if ana_data.options.output is not None:
         cell_type_dis_df.to_csv(f"{ana_data.options.output}/cell_type_dis_in_niche_clusters.csv", index=False)
     if niche_cluster_order is None:
-        niche_cluster_order = _nc_order_from_anadata(ana_data=ana_data)
+        niche_cluster_order = cal_nc_order_from_anadata(ana_data=ana_data)
 
     return plot_cell_type_enrichment_in_niche_clusters(
         cell_type_dis_df=cell_type_dis_df,
@@ -2419,7 +2252,7 @@ def plot_cell_type_enrichment_in_niche_clusters_by_sample_from_anadata(
     if background_name is None:
         background_name = "dataset-wide" if dataset_background else "sample-wide"
     if niche_cluster_order is None:
-        niche_cluster_order = _nc_order_from_anadata(ana_data=ana_data)
+        niche_cluster_order = cal_nc_order_from_anadata(ana_data=ana_data)
 
     output = []
     for sample in ana_data.meta_data_df["Sample"].unique():
@@ -2481,31 +2314,14 @@ def plot_cell_type_with_niche_cluster(ana_data: AnaData) -> None:
     -------
     None."""
 
-    if ana_data.cell_level_niche_cluster_assign is None:
-        warning("No niche cluster assign data found. Skip cell type with niche cluster visualization.")
+    cell_type_dis_df = _cal_cell_type_dis_in_niche_clusters(ana_data=ana_data)
+    if cell_type_dis_df is None:
+        warning("Skip cell type with niche cluster visualization.")
         return None
-    if ana_data.cell_type_codes is None:
-        warning("No cell type codes found. Skip cell type with niche cluster visualization.")
-        return None
-
-    # calculate cell type distribution in each niche cluster
-    data_df = ana_data.meta_data_df.join(ana_data.cell_level_niche_cluster_assign)
-    cell_type_dis = np.matmul(
-        data_df[ana_data.cell_level_niche_cluster_assign.columns].T, ana_data.cell_type_coding
-    )  # n_clusters x n_cell_types
-    cell_type_dis_df = pd.DataFrame(cell_type_dis)
-    cell_type_dis_df.columns = ana_data.cell_type_codes["Cell_Type"]
     if ana_data.options.output is not None:
         cell_type_dis_df.to_csv(f"{ana_data.options.output}/cell_type_dis_in_niche_clusters.csv", index=False)
 
-    # nc_order
-    nc_scores = cal_nc_scores(
-        cell_level_niche_cluster_assign=ana_data.cell_level_niche_cluster_assign,
-        reverse=ana_data.options.reverse,
-        niche_cluster_score=ana_data.niche_cluster_score,
-    )
-    nc_order = [f"NicheCluster_{x.split()[-1]}" for x in cal_nc_order(cal_nc_order_index(nc_scores))]
-    # cell type distribution dataframe
+    nc_order = cal_nc_order_from_anadata(ana_data=ana_data)
     cell_type_dis_df = cell_type_dis_df.loc[nc_order]
 
     plot_cell_type_loading_in_niche_clusters(

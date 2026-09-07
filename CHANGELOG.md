@@ -5,6 +5,11 @@
 Added:
 
 - `plot_cell_type_enrichment_in_niche_clusters` to show the log2 cell type enrichment of each niche cluster against a background composition, and its `_from_anadata` and `_by_sample_from_anadata` variants
+- `resolve_fontsize`, `text_width`, `text_height` and `select_and_order` helpers in `analysis.utils`, and `cal_nc_order_from_anadata` in `analysis.niche_cluster`
+
+Changed:
+
+- Reuse the helpers above across the analysis plotting functions instead of repeating the cell type distribution and niche cluster ordering code in each of them
 
 Fixed:
 
