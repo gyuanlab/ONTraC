@@ -2,6 +2,10 @@
 
 ## [2.1.3] - XXXX-XXXX-XX
 
+Added:
+
+- `plot_cell_type_enrichment_in_niche_clusters` to show the log2 cell type enrichment of each niche cluster against a background composition, and its `_from_anadata` and `_by_sample_from_anadata` variants
+
 Fixed:
 
 - handle None output path in `plot_niche_cluster_connectivity_bysample_from_anadata`

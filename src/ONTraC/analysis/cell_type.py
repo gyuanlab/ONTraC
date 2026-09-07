@@ -1635,6 +1635,840 @@ def plot_cell_type_dis_across_niche_cluster_from_anadata(ana_data: AnaData) -> O
     )
 
 
+def _resolve_fontsize(fontsize: Optional[Union[float, str]] = None, key: str = "font.size") -> float:
+    """Resolve a font size to points.
+
+    Relative sizes (``'large'``, ``'small'``, ...) and the ``matplotlib`` defaults are resolved
+    against ``rcParams['font.size']``, so seaborn contexts (``sns.plotting_context``) are respected.
+
+    Parameters
+    ----------
+    fontsize :
+        Optional[Union[float, str]], the font size to resolve. Defaults to ``rcParams[key]``.
+    key :
+        str, the ``rcParams`` key holding the default font size.
+
+    Returns
+    -------
+    float, the font size in points."""
+
+    fontsize = mpl.rcParams[key] if fontsize is None else fontsize
+    return mpl.font_manager.FontProperties(size=fontsize).get_size_in_points()
+
+
+def _text_width(text: str, fontsize: Optional[float] = None) -> float:
+    """Estimate the rendered width of ``text`` in inches.
+
+    A rough average glyph width is enough here: it is only used to reserve figure margins for
+    labels that matplotlib lays out after the figure size is fixed.
+
+    Parameters
+    ----------
+    text :
+        str, the text to measure.
+    fontsize :
+        Optional[float], font size in points. Defaults to ``rcParams['font.size']``.
+
+    Returns
+    -------
+    float, the estimated width in inches."""
+
+    return 0.5 * _resolve_fontsize(fontsize=fontsize) / 72 * len(text)
+
+
+def _text_height(fontsize: float) -> float:
+    """Return the vertical room in inches one line of text needs, leading included.
+
+    Parameters
+    ----------
+    fontsize :
+        float, font size in points.
+
+    Returns
+    -------
+    float, the line height in inches."""
+
+    return 1.6 * fontsize / 72
+
+
+def _select_and_order(items: List[str], order: Optional[List[str]] = None, item_name: str = "item") -> List[str]:
+    """Keep the entries listed in ``order``, in that order.
+
+    Parameters
+    ----------
+    items :
+        List[str], the available items.
+    order :
+        Optional[List[str]], the items to keep, in the wanted order. Defaults to all ``items`` in
+        their original order.
+    item_name :
+        str, how the items are called in the warning about unknown entries.
+
+    Returns
+    -------
+    List[str], the selected items."""
+
+    if order is None:
+        return items
+    unknown = [item for item in order if item not in items]
+    if len(unknown) > 0:
+        warning(f"Unknown {item_name}(s) ignored: {unknown}.")
+    return [item for item in order if item in items]
+
+
+def _nc_order_from_anadata(ana_data: AnaData) -> Optional[List[str]]:
+    """Return the niche clusters ordered along the niche trajectory (NT score).
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData, the data for analysis.
+
+    Returns
+    -------
+    None or List[str], the ordered niche cluster names."""
+
+    if ana_data.cell_level_niche_cluster_assign is None:
+        warning("No niche cluster assign data found. Niche clusters are kept in their original order.")
+        return None
+
+    nc_scores = cal_nc_scores(
+        cell_level_niche_cluster_assign=ana_data.cell_level_niche_cluster_assign,
+        reverse=ana_data.options.reverse,
+        niche_cluster_score=ana_data.niche_cluster_score,
+    )
+    return [f"NicheCluster_{x.split()[-1]}" for x in cal_nc_order(cal_nc_order_index(nc_scores))]
+
+
+def _cal_cell_type_dis_in_niche_clusters(
+    ana_data: AnaData,
+    cell_ids: Optional[pd.Index] = None,
+) -> Optional[pd.DataFrame]:
+    """Calculate the cell type distribution in each niche cluster.
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData, the data for analysis.
+    cell_ids :
+        Optional[pd.Index], only count these cells (spots). Defaults to all cells.
+
+    Returns
+    -------
+    None or pd.DataFrame, the cell type distribution (niche clusters x cell types)."""
+
+    if ana_data.cell_level_niche_cluster_assign is None:
+        warning("No niche cluster assign data found.")
+        return None
+    if ana_data.cell_type_codes is None:
+        warning("No cell type codes found.")
+        return None
+
+    data_df = ana_data.meta_data_df.join(ana_data.cell_level_niche_cluster_assign)
+    if cell_ids is not None:
+        data_df = data_df.loc[cell_ids]
+    if data_df.shape[0] == 0:
+        warning("No cell found.")
+        return None
+
+    t = pd.CategoricalDtype(categories=ana_data.cell_type_codes["Cell_Type"], ordered=True)
+    cell_type = data_df["Cell_Type"].astype(t)
+    cell_type_one_hot = np.zeros(shape=(data_df.shape[0], ana_data.cell_type_codes.shape[0]))
+    known = np.asarray(cell_type.cat.codes) >= 0  # cell types absent from the codes are not counted
+    cell_type_one_hot[np.arange(data_df.shape[0])[known], np.asarray(cell_type.cat.codes)[known]] = 1
+    cell_type_dis = np.matmul(
+        data_df[ana_data.cell_level_niche_cluster_assign.columns].T, cell_type_one_hot
+    )  # n_clusters x n_cell_types
+    cell_type_dis_df = pd.DataFrame(cell_type_dis)
+    cell_type_dis_df.columns = ana_data.cell_type_codes["Cell_Type"]
+    return cell_type_dis_df
+
+
+def _cal_cell_type_enrichment(
+    cell_type_dis_df: pd.DataFrame,
+    background_dis_df: Optional[pd.DataFrame] = None,
+    cell_type_order: Optional[List[str]] = None,
+    niche_cluster_order: Optional[List[str]] = None,
+) -> Optional[Tuple[pd.DataFrame, pd.Series]]:
+    """Calculate the log2 cell type enrichment of each niche cluster against a background.
+
+    The enrichment of a cell type in a niche cluster is its composition in that niche cluster
+    divided by its composition in the background, so 0 (in log2) means as abundant as expected.
+    The background always covers all cell types and all niche clusters, so selecting a subset for
+    the figure does not change the enrichment values.
+
+    Parameters
+    ----------
+    cell_type_dis_df :
+        pd.DataFrame, the cell type distribution (niche clusters x cell types).
+    background_dis_df :
+        Optional[pd.DataFrame], the cell type distribution the background composition is
+        calculated from. Defaults to ``cell_type_dis_df`` itself.
+    cell_type_order :
+        Optional[List[str]], cell types to keep, in the wanted order. Defaults to all cell types.
+    niche_cluster_order :
+        Optional[List[str]], niche clusters to keep, in the wanted order. Defaults to all niche clusters.
+
+    Returns
+    -------
+    None or Tuple[pd.DataFrame, pd.Series]. The log2 fold change against the background
+    (niche clusters x cell types) and the fraction of the data assigned to each niche cluster."""
+
+    data_df = cell_type_dis_df.apply(pd.to_numeric, errors="coerce").fillna(0).clip(lower=0)
+    background_df = data_df if background_dis_df is None else \
+        background_dis_df.apply(pd.to_numeric, errors="coerce").fillna(0).clip(lower=0)
+    background_df = background_df[[cell_type for cell_type in data_df.columns if cell_type in background_df.columns]]
+    if data_df.shape[1] == 0 or background_df.to_numpy().sum() <= 0:
+        warning("No positive cell type distribution values found. Skip cell type enrichment visualization.")
+        return None
+
+    cluster_size = data_df.sum(axis=1)
+    if (cluster_size <= 0).any():
+        warning(f"Empty niche cluster(s) detected: {list(cluster_size[cluster_size <= 0].index)}. They are dropped.")
+        data_df = data_df.loc[cluster_size > 0]
+    if data_df.shape[0] == 0:
+        warning("No niche cluster left. Skip cell type enrichment visualization.")
+        return None
+
+    background = background_df.sum(axis=0) / background_df.to_numpy().sum()  # background cell type composition
+    valid_cell_types = background[background > 0].index.tolist()
+    if len(valid_cell_types) == 0:
+        warning("No positive cell type composition values found. Skip cell type enrichment visualization.")
+        return None
+
+    composition_df = data_df[valid_cell_types].div(data_df[valid_cell_types].sum(axis=1), axis=0)
+    with np.errstate(divide="ignore"):  # cell types missing from a niche cluster give -inf
+        log2_fold_change_df = np.log2(composition_df.div(background[valid_cell_types], axis=1))
+
+    shown_cell_types = _select_and_order(items=valid_cell_types, order=cell_type_order, item_name="cell type")
+    shown_niche_clusters = _select_and_order(
+        items=log2_fold_change_df.index.tolist(), order=niche_cluster_order, item_name="niche cluster"
+    )
+    if len(shown_cell_types) == 0 or len(shown_niche_clusters) == 0:
+        warning("Nothing to show. Skip cell type enrichment visualization.")
+        return None
+
+    return log2_fold_change_df.loc[shown_niche_clusters, shown_cell_types], cluster_size / cluster_size.sum()
+
+
+def _format_cell_type_enrichment_log2fc(log2_fold_change: float) -> str:
+    """Format a log2 fold change for the in-cell annotations."""
+
+    if not np.isfinite(log2_fold_change):
+        return "-inf"
+    return f"{log2_fold_change:.1f}"
+
+
+def _format_niche_cluster_enrichment_labels(
+    niche_clusters: List[str],
+    cluster_fraction: pd.Series,
+    niche_cluster_names: Optional[Dict[str, str]] = None,
+    show_cluster_size: bool = True,
+) -> List[str]:
+    """Build row labels combining the short niche cluster name, an optional alias and its size."""
+
+    labels = []
+    for niche_cluster in niche_clusters:
+        suffix = str(niche_cluster).split("_")[-1]
+        label = f"NC{suffix}" if suffix.isdigit() else str(niche_cluster)
+        if niche_cluster_names is not None and niche_cluster in niche_cluster_names:
+            label = f"{label} {niche_cluster_names[niche_cluster]}"
+        if show_cluster_size:
+            label = f"{label}  ({cluster_fraction[niche_cluster]:.0%})"
+        labels.append(label)
+    return labels
+
+
+def _cell_type_enrichment_layout(
+    row_labels: List[str],
+    col_labels: List[str],
+    title: str,
+    subtitle: str,
+    cbar_label: str,
+    title_fontsize: float,
+    subtitle_fontsize: float,
+    cell_size: Optional[float] = None,
+    figsize: Optional[Tuple[float, float]] = None,
+) -> Dict[str, Any]:
+    """Place square heatmap cells, the tick labels and the header inside the figure.
+
+    Tick labels, title and colorbar are laid out by matplotlib only after the figure size is
+    fixed, so the room they need is reserved here instead of relying on ``tight_layout``. All
+    header rows are as tall as the text they hold, hence they follow the seaborn context.
+
+    Parameters
+    ----------
+    row_labels :
+        List[str], the niche cluster labels shown along the y-axis.
+    col_labels :
+        List[str], the cell type labels shown along the x-axis.
+    title :
+        str, figure title.
+    subtitle :
+        str, explanatory line below the title.
+    cbar_label :
+        str, colorbar label.
+    title_fontsize :
+        float, title font size in points.
+    subtitle_fontsize :
+        float, font size in points of the subtitle and the colorbar texts.
+    cell_size :
+        Optional[float], edge length of a heatmap cell in inches. Defaults to a size following the
+        tick font, so it grows with the seaborn context.
+    figsize :
+        Optional[Tuple[float, float]], figure size. If given, ``cell_size`` is shrunk to fit.
+
+    Returns
+    -------
+    Dict[str, Any] with the figure size (``figsize``), the heatmap and colorbar axes rectangles
+    (``heatmap_rect`` and ``cbar_rect``, as ``[left, bottom, width, height]`` in figure
+    coordinates) and the title and subtitle paddings in points (``title_pad`` and ``subtitle_pad``)."""
+
+    n_rows, n_cols = len(row_labels), len(col_labels)
+    subtitle_height, title_height = _text_height(subtitle_fontsize), _text_height(title_fontsize)
+    cbar_height = _text_height(subtitle_fontsize)  # thickness of the colorbar itself
+    # from the heatmap upwards: subtitle, title, gap, colorbar tick labels, colorbar, colorbar label, pad
+    header_height = subtitle_height + title_height + 4 * _text_height(subtitle_fontsize) + cbar_height
+    left = _text_width(text=max(row_labels, key=len), fontsize=_resolve_fontsize(key="ytick.labelsize")) + 0.15
+    tick_fontsize = _resolve_fontsize(key="xtick.labelsize")
+    bottom = 0.5 * _text_width(  # x tick labels are rotated by 30 degrees
+        text=max(col_labels, key=len), fontsize=tick_fontsize
+    ) + 1.2 * _text_height(tick_fontsize)
+    # 0.045 inch per point keeps the default 0.45 inch cell at the default 10 pt tick font
+    cell_size = 0.045 * tick_fontsize if cell_size is None else cell_size
+    title_width = _text_width(text=title, fontsize=title_fontsize)
+    subtitle_width = _text_width(text=subtitle, fontsize=subtitle_fontsize)
+    cbar_label_width = _text_width(text=cbar_label, fontsize=subtitle_fontsize)
+
+    if figsize is None:
+        heatmap_width, heatmap_height = cell_size * n_cols, cell_size * n_rows
+        cbar_width = min(heatmap_width, max(cbar_label_width, 1.8))
+        right = max(
+            0.15,
+            title_width - heatmap_width,
+            subtitle_width - heatmap_width,
+            (cbar_label_width - cbar_width) / 2 + 0.15,
+        )  # the header may be wider than the heatmap itself
+        figsize = (left + heatmap_width + right, bottom + heatmap_height + header_height)
+    else:
+        cell_size = min((figsize[0] - left - 0.15) / n_cols, (figsize[1] - bottom - header_height) / n_rows)
+        if cell_size <= 0:
+            warning("The given `figsize` is too small for the labels and header. Labels may overlap.")
+            cell_size = 0.05
+        heatmap_width, heatmap_height = cell_size * n_cols, cell_size * n_rows
+        cbar_width = min(heatmap_width, max(cbar_label_width, 1.8))
+
+    # the colorbar sits above the title, right aligned with the heatmap
+    cbar_bottom = bottom + heatmap_height + subtitle_height + title_height + 2 * _text_height(subtitle_fontsize)
+    return {
+        "figsize": figsize,
+        "heatmap_rect": [
+            left / figsize[0],
+            bottom / figsize[1],
+            heatmap_width / figsize[0],
+            heatmap_height / figsize[1],
+        ],
+        "cbar_rect": [
+            (left + heatmap_width - cbar_width) / figsize[0],
+            cbar_bottom / figsize[1],
+            cbar_width / figsize[0],
+            cbar_height / figsize[1],
+        ],
+        "subtitle_pad": 0.5 * subtitle_fontsize,
+        "title_pad": 0.5 * subtitle_fontsize + subtitle_height * 72,
+    }
+
+
+def plot_cell_type_enrichment_in_niche_clusters(
+    cell_type_dis_df: pd.DataFrame,
+    background_dis_df: Optional[pd.DataFrame] = None,
+    cell_type_order: Optional[List[str]] = None,
+    niche_cluster_order: Optional[List[str]] = None,
+    niche_cluster_names: Optional[Dict[str, str]] = None,
+    annotate_threshold: float = 1.0,
+    center: float = 0,
+    vmin: Optional[float] = None,
+    vmax: Optional[float] = None,
+    cmap: str = "RdBu_r",
+    title: str = "What each niche cluster is made of",
+    subtitle: Optional[str] = None,
+    cbar_name: str = "log2 enrichment vs background",
+    background_name: str = "dataset-wide",
+    show_cluster_size: bool = True,
+    title_fontsize: Optional[Union[float, str]] = None,
+    subtitle_fontsize: Optional[Union[float, str]] = None,
+    annot_fontsize: Optional[Union[float, str]] = None,
+    cell_size: Optional[float] = None,
+    linewidths: float = 1.0,
+    figsize: Optional[Tuple[float, float]] = None,
+    output_file_path: Optional[Union[str, Path]] = None,
+) -> Optional[Tuple[plt.Figure, List[plt.Axes]]]:
+    """Plot the log2 cell type enrichment of each niche cluster against a background.
+
+    Each cell shows the cell type composition of one niche cluster divided by the composition of
+    the background, in log2. 0 means the cell type is as abundant in this niche cluster as
+    expected by chance, 1 means twice as abundant and -1 half as abundant. Colors are centered at
+    0 and only clearly enriched or depleted cells are annotated, to keep the figure readable.
+
+    Parameters
+    ----------
+    cell_type_dis_df :
+        pd.DataFrame, the cell type distribution in each niche cluster (niche clusters x cell types).
+    background_dis_df :
+        Optional[pd.DataFrame], the cell type distribution the background composition is calculated
+        from, e.g. the whole dataset when ``cell_type_dis_df`` holds a single sample. Defaults to
+        ``cell_type_dis_df`` itself.
+    cell_type_order :
+        Optional[List[str]], cell types to show, in the wanted order. Defaults to all cell types.
+        The background always covers all cell types, so showing a subset does not change the values.
+    niche_cluster_order :
+        Optional[List[str]], niche clusters to show, in the wanted order. Defaults to all niche clusters.
+    niche_cluster_names :
+        Optional[Dict[str, str]], niche cluster index to a descriptive alias, e.g.
+        ``{'NicheCluster_0': 'Luminal-plasma'}``. Aliases are appended to the row labels.
+    annotate_threshold :
+        float, annotate cells with an absolute log2 fold change >= this value. Use 0 to annotate
+        every cell.
+    center :
+        float, the log2 fold change getting the neutral color. Defaults to 0, i.e. as abundant as
+        the background. It only shifts the color scale, not the annotations.
+    vmin :
+        Optional[float], lower limit of the color scale, in log2 fold change. Must be < ``center``.
+        Values below it keep the extreme color and their true annotation.
+    vmax :
+        Optional[float], upper limit of the color scale, in log2 fold change. Must be > ``center``.
+        When neither ``vmin`` nor ``vmax`` is given, the scale is symmetric around ``center`` and
+        reaches as far as the closer of the two data extremes, so a single extreme value on one
+        side does not flatten the whole scale.
+    cmap :
+        str, diverging colormap name used for the log2 fold change.
+    title :
+        str, figure title.
+    subtitle :
+        Optional[str], explanatory line below the title. Defaults to a description of the
+        background and the annotation threshold.
+    cbar_name :
+        str, colorbar label. It is shown together with the depleted/enriched directions.
+    background_name :
+        str, how the background is called in the default subtitle.
+    show_cluster_size :
+        bool, whether to append the fraction of the data assigned to each niche cluster to the row labels.
+    title_fontsize :
+        Optional[Union[float, str]], title font size. Defaults to ``rcParams['axes.titlesize']``,
+        i.e. it follows ``sns.plotting_context``.
+    subtitle_fontsize :
+        Optional[Union[float, str]], font size of the subtitle and the colorbar texts. Defaults to
+        80% of the title font size.
+    annot_fontsize :
+        Optional[Union[float, str]], font size of the in-cell log2 fold change annotations.
+        Defaults to ``subtitle_fontsize``.
+    cell_size :
+        Optional[float], edge length of a heatmap cell in inches. Cells are always square. Defaults
+        to 0.045 inch per point of the tick font size, i.e. it follows ``sns.plotting_context``.
+    linewidths :
+        float, width of the white lines separating cells.
+    figsize :
+        Optional[Tuple[float, float]], figure size. Defaults to a size holding square cells, the
+        niche cluster and cell type labels and the header. If given, ``cell_size`` is shrunk to fit.
+    output_file_path :
+        Optional[Union[str, Path]], the output directory.
+
+    Returns
+    -------
+    None or Tuple[plt.Figure, List[plt.Axes]]. The axes list is ``[ax_heatmap, ax_colorbar]``."""
+
+    if annotate_threshold < 0:
+        raise ValueError("annotate_threshold must be a non-negative log2 fold change.")
+    if vmin is not None and vmin >= center:
+        raise ValueError("vmin must be a log2 fold change below `center`.")
+    if vmax is not None and vmax <= center:
+        raise ValueError("vmax must be a log2 fold change above `center`.")
+
+    enrichment = _cal_cell_type_enrichment(
+        cell_type_dis_df=cell_type_dis_df,
+        background_dis_df=background_dis_df,
+        cell_type_order=cell_type_order,
+        niche_cluster_order=niche_cluster_order,
+    )
+    if enrichment is None:
+        return None
+    log2_fold_change_df, cluster_fraction = enrichment
+
+    log2_fold_change = log2_fold_change_df.to_numpy(dtype=float)
+    finite_values = log2_fold_change[np.isfinite(log2_fold_change)]
+    if finite_values.size == 0:
+        warning("No finite log2 fold change found. Skip cell type enrichment visualization.")
+        return None
+    # Niche clusters without any cell of a cell type have no finite log2; floor them at the lowest value.
+    color_values = np.where(np.isfinite(log2_fold_change), log2_fold_change, finite_values.min())
+
+    if vmin is None and vmax is None:
+        # A symmetric range around `center`, limited by the side closer to it, so that one extreme
+        # value on the other side does not flatten the whole scale.
+        limit = min(abs(color_values.min() - center), abs(color_values.max() - center))
+        vmin, vmax = center - limit, center + limit
+    else:
+        vmin = float(color_values.min()) if vmin is None else vmin
+        vmax = float(color_values.max()) if vmax is None else vmax
+    vmin, vmax = min(vmin, center - 1e-6), max(vmax, center + 1e-6)  # keep `center` inside the color range
+    norm = mpl.colors.TwoSlopeNorm(vmin=vmin, vcenter=center, vmax=vmax)  # `center` gets the neutral color
+
+    annot = np.array(
+        [
+            [_format_cell_type_enrichment_log2fc(value) if not abs(value) < annotate_threshold else ""
+             for value in row]
+            for row in log2_fold_change
+        ]
+    )
+    row_labels = _format_niche_cluster_enrichment_labels(
+        niche_clusters=log2_fold_change_df.index.tolist(),
+        cluster_fraction=cluster_fraction,
+        niche_cluster_names=niche_cluster_names,
+        show_cluster_size=show_cluster_size,
+    )
+    plot_df = pd.DataFrame(color_values, index=row_labels, columns=log2_fold_change_df.columns)
+
+    if subtitle is None:
+        subtitle = (
+            f"log2 enrichment vs. the {background_name} background; "
+            f"labels shown where |log2| ≥ {annotate_threshold:g}."
+        )
+        if show_cluster_size:
+            subtitle += "  Cluster size in brackets."
+    cbar_label = f"depleted ←  {cbar_name}  → enriched"
+
+    title_fontsize = _resolve_fontsize(fontsize=title_fontsize, key="axes.titlesize")
+    subtitle_fontsize = 0.8 * title_fontsize if subtitle_fontsize is None else _resolve_fontsize(subtitle_fontsize)
+    annot_fontsize = subtitle_fontsize if annot_fontsize is None else _resolve_fontsize(annot_fontsize)
+    layout = _cell_type_enrichment_layout(
+        row_labels=row_labels,
+        col_labels=[str(column) for column in plot_df.columns],
+        title=title,
+        subtitle=subtitle,
+        cbar_label=cbar_label,
+        title_fontsize=title_fontsize,
+        subtitle_fontsize=subtitle_fontsize,
+        cell_size=cell_size,
+        figsize=figsize,
+    )
+    fig = plt.figure(figsize=layout["figsize"])
+    ax = fig.add_axes(layout["heatmap_rect"])
+    ax_cbar = fig.add_axes(layout["cbar_rect"])
+
+    sns.heatmap(
+        plot_df,
+        ax=ax,
+        cmap=cmap,
+        norm=norm,
+        annot=annot,
+        fmt="",
+        annot_kws={"fontsize": annot_fontsize},
+        linewidths=linewidths,
+        linecolor="white",
+        square=True,
+        cbar_ax=ax_cbar,
+        cbar_kws={"orientation": "horizontal"},
+    )
+    ax.set_xlabel("")
+    ax.set_ylabel("")
+    ax.tick_params(axis="both", left=False, bottom=False)
+    plt.setp(ax.get_xticklabels(), rotation=30, ha="right", rotation_mode="anchor")
+    plt.setp(ax.get_yticklabels(), rotation=0)
+
+    ax.set_title(title, loc="left", fontsize=title_fontsize, pad=layout["title_pad"])
+    ax.annotate(
+        subtitle,
+        xy=(0, 1),
+        xycoords="axes fraction",
+        xytext=(0, layout["subtitle_pad"]),
+        textcoords="offset points",
+        ha="left",
+        va="bottom",
+        fontsize=subtitle_fontsize,
+        color="0.4",
+    )
+
+    # A narrow colorbar only fits a few tick labels, and neighboring ticks must stay apart.
+    max_ticks = max(3, int(layout["cbar_rect"][2] * layout["figsize"][0] / 0.6))
+    ticks: List[float] = []
+    for tick in [vmin, vmax, center, (vmin + center) / 2, (vmax + center) / 2]:
+        if len(ticks) < max_ticks and all(abs(tick - shown) > 0.12 * (vmax - vmin) for shown in ticks):
+            ticks.append(tick)
+    ticks.sort()
+    colorbar = ax.collections[0].colorbar
+    colorbar.set_ticks(ticks)
+    colorbar.set_ticklabels(
+        [f"{tick:.2g}" if tick != center else f"{center:g} (neutral)" for tick in ticks]
+    )
+    colorbar.ax.tick_params(labelsize=subtitle_fontsize, length=0)
+    # Keep the outermost tick labels inside the figure.
+    colorbar_ticklabels = colorbar.ax.get_xticklabels()
+    colorbar_ticklabels[0].set_ha("left")
+    colorbar_ticklabels[-1].set_ha("right")
+    colorbar.outline.set_visible(False)  # type: ignore
+    colorbar.set_label(cbar_label, fontsize=subtitle_fontsize)
+    colorbar.ax.xaxis.set_label_position("top")
+
+    if output_file_path is not None:
+        fig.savefig(f"{output_file_path}/cell_type_enrichment_in_niche_clusters.pdf", transparent=True)
+        plt.close(fig)
+        return None
+    else:
+        return fig, [ax, ax_cbar]
+
+
+def plot_cell_type_enrichment_in_niche_clusters_from_anadata(
+    ana_data: AnaData,
+    cell_type_order: Optional[List[str]] = None,
+    niche_cluster_order: Optional[List[str]] = None,
+    niche_cluster_names: Optional[Dict[str, str]] = None,
+    annotate_threshold: float = 1.0,
+    center: float = 0,
+    vmin: Optional[float] = None,
+    vmax: Optional[float] = None,
+    cmap: str = "RdBu_r",
+    title: str = "What each niche cluster is made of",
+    subtitle: Optional[str] = None,
+    cbar_name: str = "log2 enrichment vs background",
+    background_name: str = "dataset-wide",
+    show_cluster_size: bool = True,
+    title_fontsize: Optional[Union[float, str]] = None,
+    subtitle_fontsize: Optional[Union[float, str]] = None,
+    annot_fontsize: Optional[Union[float, str]] = None,
+    cell_size: Optional[float] = None,
+    linewidths: float = 1.0,
+    figsize: Optional[Tuple[float, float]] = None,
+) -> Optional[Tuple[plt.Figure, List[plt.Axes]]]:
+    """Plot the log2 cell type enrichment of each niche cluster against the dataset-wide background.
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData, the data for analysis.
+    cell_type_order :
+        Optional[List[str]], cell types to show, in the wanted order. Defaults to all cell types.
+    niche_cluster_order :
+        Optional[List[str]], niche clusters to show, in the wanted order. Defaults to all niche
+        clusters, ordered along the niche trajectory (NT score).
+    niche_cluster_names :
+        Optional[Dict[str, str]], niche cluster index to a descriptive alias, e.g.
+        ``{'NicheCluster_0': 'Luminal-plasma'}``.
+    annotate_threshold :
+        float, annotate cells with an absolute log2 fold change >= this value.
+    center :
+        float, the log2 fold change getting the neutral color.
+    vmin :
+        Optional[float], lower limit of the color scale, in log2 fold change. Must be < ``center``.
+    vmax :
+        Optional[float], upper limit of the color scale, in log2 fold change. Must be > ``center``.
+        When neither limit is given, the scale is symmetric around ``center`` and reaches as far as
+        the closer of the two data extremes.
+    cmap :
+        str, diverging colormap name used for the log2 fold change.
+    title :
+        str, figure title.
+    subtitle :
+        Optional[str], explanatory line below the title.
+    cbar_name :
+        str, colorbar label.
+    background_name :
+        str, how the background is called in the default subtitle.
+    show_cluster_size :
+        bool, whether to append the fraction of the data assigned to each niche cluster to the row labels.
+    title_fontsize :
+        Optional[Union[float, str]], title font size.
+    subtitle_fontsize :
+        Optional[Union[float, str]], font size of the subtitle and the colorbar texts.
+    annot_fontsize :
+        Optional[Union[float, str]], font size of the in-cell log2 fold change annotations.
+    cell_size :
+        Optional[float], edge length of a heatmap cell in inches. Cells are always square.
+    linewidths :
+        float, width of the white lines separating cells.
+    figsize :
+        Optional[Tuple[float, float]], figure size.
+
+    Returns
+    -------
+    None or Tuple[plt.Figure, List[plt.Axes]]."""
+
+    cell_type_dis_df = _cal_cell_type_dis_in_niche_clusters(ana_data=ana_data)
+    if cell_type_dis_df is None:
+        warning("Skip cell type enrichment in niche clusters visualization.")
+        return None
+    if ana_data.options.output is not None:
+        cell_type_dis_df.to_csv(f"{ana_data.options.output}/cell_type_dis_in_niche_clusters.csv", index=False)
+    if niche_cluster_order is None:
+        niche_cluster_order = _nc_order_from_anadata(ana_data=ana_data)
+
+    return plot_cell_type_enrichment_in_niche_clusters(
+        cell_type_dis_df=cell_type_dis_df,
+        cell_type_order=cell_type_order,
+        niche_cluster_order=niche_cluster_order,
+        niche_cluster_names=niche_cluster_names,
+        annotate_threshold=annotate_threshold,
+        center=center,
+        vmin=vmin,
+        vmax=vmax,
+        cmap=cmap,
+        title=title,
+        subtitle=subtitle,
+        cbar_name=cbar_name,
+        background_name=background_name,
+        show_cluster_size=show_cluster_size,
+        title_fontsize=title_fontsize,
+        subtitle_fontsize=subtitle_fontsize,
+        annot_fontsize=annot_fontsize,
+        cell_size=cell_size,
+        linewidths=linewidths,
+        figsize=figsize,
+        output_file_path=ana_data.options.output,
+    )
+
+
+def plot_cell_type_enrichment_in_niche_clusters_by_sample_from_anadata(
+    ana_data: AnaData,
+    dataset_background: bool = True,
+    cell_type_order: Optional[List[str]] = None,
+    niche_cluster_order: Optional[List[str]] = None,
+    niche_cluster_names: Optional[Dict[str, str]] = None,
+    annotate_threshold: float = 1.0,
+    center: float = 0,
+    vmin: Optional[float] = None,
+    vmax: Optional[float] = None,
+    cmap: str = "RdBu_r",
+    title: str = "What each niche cluster is made of",
+    subtitle: Optional[str] = None,
+    cbar_name: str = "log2 enrichment vs background",
+    background_name: Optional[str] = None,
+    show_cluster_size: bool = True,
+    title_fontsize: Optional[Union[float, str]] = None,
+    subtitle_fontsize: Optional[Union[float, str]] = None,
+    annot_fontsize: Optional[Union[float, str]] = None,
+    cell_size: Optional[float] = None,
+    linewidths: float = 1.0,
+    figsize: Optional[Tuple[float, float]] = None,
+) -> Optional[List[Tuple[plt.Figure, List[plt.Axes]]]]:
+    """Plot the log2 cell type enrichment of each niche cluster for each sample.
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData, the data for analysis.
+    dataset_background :
+        bool, whether to compare each sample against the dataset-wide background. Enrichments are
+        comparable across samples this way. Set it to False to compare each sample against its own
+        composition instead.
+    cell_type_order :
+        Optional[List[str]], cell types to show, in the wanted order. Defaults to all cell types.
+    niche_cluster_order :
+        Optional[List[str]], niche clusters to show, in the wanted order. Defaults to all niche
+        clusters, ordered along the niche trajectory (NT score).
+    niche_cluster_names :
+        Optional[Dict[str, str]], niche cluster index to a descriptive alias, e.g.
+        ``{'NicheCluster_0': 'Luminal-plasma'}``.
+    annotate_threshold :
+        float, annotate cells with an absolute log2 fold change >= this value.
+    center :
+        float, the log2 fold change getting the neutral color.
+    vmin :
+        Optional[float], lower limit of the color scale, in log2 fold change. Must be < ``center``.
+        Set it together with ``vmax`` to give every sample the same color scale, as the default
+        limits follow each sample's own data.
+    vmax :
+        Optional[float], upper limit of the color scale, in log2 fold change. Must be > ``center``.
+    cmap :
+        str, diverging colormap name used for the log2 fold change.
+    title :
+        str, figure title. The sample name is appended to it.
+    subtitle :
+        Optional[str], explanatory line below the title.
+    cbar_name :
+        str, colorbar label.
+    background_name :
+        Optional[str], how the background is called in the default subtitle. Defaults to
+        ``'dataset-wide'`` or ``'sample-wide'`` according to ``dataset_background``.
+    show_cluster_size :
+        bool, whether to append the fraction of the sample assigned to each niche cluster to the row labels.
+    title_fontsize :
+        Optional[Union[float, str]], title font size.
+    subtitle_fontsize :
+        Optional[Union[float, str]], font size of the subtitle and the colorbar texts.
+    annot_fontsize :
+        Optional[Union[float, str]], font size of the in-cell log2 fold change annotations.
+    cell_size :
+        Optional[float], edge length of a heatmap cell in inches. Cells are always square.
+    linewidths :
+        float, width of the white lines separating cells.
+    figsize :
+        Optional[Tuple[float, float]], figure size.
+
+    Returns
+    -------
+    None or List[Tuple[plt.Figure, List[plt.Axes]]]. Figures are saved and closed, and None is
+    returned, when an output directory is set."""
+
+    if "Sample" not in ana_data.meta_data_df.columns:
+        warning("No `Sample` column found. Skip cell type enrichment in niche clusters visualization by sample.")
+        return None
+
+    background_dis_df = _cal_cell_type_dis_in_niche_clusters(ana_data=ana_data) if dataset_background else None
+    if dataset_background and background_dis_df is None:
+        warning("Skip cell type enrichment in niche clusters visualization by sample.")
+        return None
+    if background_name is None:
+        background_name = "dataset-wide" if dataset_background else "sample-wide"
+    if niche_cluster_order is None:
+        niche_cluster_order = _nc_order_from_anadata(ana_data=ana_data)
+
+    output = []
+    for sample in ana_data.meta_data_df["Sample"].unique():
+
+        cell_type_dis_df = _cal_cell_type_dis_in_niche_clusters(
+            ana_data=ana_data,
+            cell_ids=ana_data.meta_data_df[ana_data.meta_data_df["Sample"] == sample].index,
+        )
+        if cell_type_dis_df is None:
+            warning(f"Skip cell type enrichment in niche clusters visualization for sample {sample}.")
+            continue
+
+        result = plot_cell_type_enrichment_in_niche_clusters(
+            cell_type_dis_df=cell_type_dis_df,
+            background_dis_df=background_dis_df,
+            cell_type_order=cell_type_order,
+            niche_cluster_order=niche_cluster_order,
+            niche_cluster_names=niche_cluster_names,
+            annotate_threshold=annotate_threshold,
+            center=center,
+            vmin=vmin,
+            vmax=vmax,
+            cmap=cmap,
+            title=f"{title} ({sample})",
+            subtitle=subtitle,
+            cbar_name=cbar_name,
+            background_name=background_name,
+            show_cluster_size=show_cluster_size,
+            title_fontsize=title_fontsize,
+            subtitle_fontsize=subtitle_fontsize,
+            annot_fontsize=annot_fontsize,
+            cell_size=cell_size,
+            linewidths=linewidths,
+            figsize=figsize,
+        )
+        if result is None:
+            continue
+        fig, axes = result
+        if ana_data.options.output is not None:
+            fig.savefig(
+                f"{ana_data.options.output}/cell_type_enrichment_in_niche_clusters_{sample}.pdf", transparent=True
+            )
+            plt.close(fig)
+        else:
+            output.append((fig, axes))
+
+    return None if ana_data.options.output is not None else output
+
+
 def plot_cell_type_with_niche_cluster(ana_data: AnaData) -> None:
     """Plot all visualization of cell type in each niche cluster.
 
@@ -1679,6 +2513,12 @@ def plot_cell_type_with_niche_cluster(ana_data: AnaData) -> None:
     )
     plot_cell_type_com_in_niche_clusters(cell_type_dis_df=cell_type_dis_df, output_file_path=ana_data.options.output)
     plot_cell_type_dis_across_niche_cluster(cell_type_dis_df=cell_type_dis_df, output_file_path=ana_data.options.output)
+    plot_cell_type_enrichment_in_niche_clusters(
+        cell_type_dis_df=cell_type_dis_df, output_file_path=ana_data.options.output
+    )
+
+    if getattr(ana_data.options, "sample", False):
+        plot_cell_type_enrichment_in_niche_clusters_by_sample_from_anadata(ana_data=ana_data)
 
 
 def cell_type_visualization(ana_data: AnaData) -> None:
