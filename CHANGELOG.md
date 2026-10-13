@@ -7,7 +7,8 @@ Added:
 - `plot_cell_type_enrichment_in_niche_clusters` to show the log2 cell type enrichment of each niche cluster against a background composition, and its `_from_anadata` and `_by_sample_from_anadata` variants
 - `resolve_fontsize`, `text_width`, `text_height` and `select_and_order` helpers in `analysis.utils`, and `cal_nc_order_from_anadata` in `analysis.niche_cluster`
 - `AnaData.cell_type_coding_df` to load and cache cell-type coding with observation IDs and cell-type names
-- Regression tests for cell- and spot-level composition plots, input preparation, ordering, artist keyword arguments and saved outputs
+- `cell_type_merge_dict` in the AnaData composition violin, KDE and histogram wrappers to combine original cell types into named groups, including anchor-cell/spot counts in the violin count panel. Unknown members warn and are ignored; invalid mappings, overlapping groups and conflicting names are rejected
+- Regression tests for cell- and spot-level composition plots, input preparation, ordering, merged groups, artist keyword arguments and saved outputs
 
 Changed:
 
@@ -16,6 +17,8 @@ Changed:
 - Use `cell_type_order` as the single display-subset and ordering control. Keep `order` and `show_categories` as keyword-only deprecated aliases in the AnaData wrappers, with priority `cell_type_order` > `order` > `show_categories`; remove these aliases and `cell_types` from the base composition plot signatures
 - Use `Niche_NTScore` for AnaData composition plots and match KDE/histogram x-axis labels to the selected score column
 - Expand private cell-type analysis helper docstrings with parameter, return-value and processing details
+- Merged composition plots use new group names for `cell_type_order` and `palette`, and violin plots also use them for `violin_width_scale`. Unmapped original types stay hidden but contribute to denominators; KDE and histogram plots include them in gray `others` unless `renormalize_shown=True`. KDE/histogram merging does not require violin count data, and `cell_type_merge_dict=None` preserves existing behavior
+- Place `cell_type_merge_dict` immediately after `cell_type_order` in the three AnaData composition plot wrappers. Only `ana_data` and `cell_type_order` accept positional arguments; all remaining plot controls are keyword-only
 
 Fixed:
 

@@ -547,6 +547,188 @@ def _prepare_cell_type_composition_nt_score_data_from_anadata(
     return composition, scores
 
 
+def _merge_cell_type_composition_columns(
+    ct_composition_df: pd.DataFrame,
+    NT_score_df: pd.DataFrame,
+    cell_type_merge_dict: Dict[str, List[str]],
+    cell_type_order: Optional[List[str]] = None,
+) -> Optional[Tuple[pd.DataFrame, Dict[str, List[str]], List[str]]]:
+    """Merge original cell types and select the new groups for display.
+
+    Parameters
+    ----------
+    ct_composition_df :
+        pd.DataFrame, prevalidated, finite, non-negative composition values
+        indexed by observation ID, with original cell types as columns.
+    NT_score_df :
+        pd.DataFrame, finite ``Niche_NTScore`` values with the same ordered
+        observation index as ``ct_composition_df``.
+    cell_type_merge_dict :
+        Dict[str, List[str]], new group names mapped to original cell types.
+        Unknown members are reported and ignored; repeated members within a
+        group are counted once. Groups cannot share valid source types.
+    cell_type_order :
+        Optional[List[str]], new groups to display in the requested order.
+        Defaults to positive-composition groups sorted by ascending weighted
+        mean NT score. Unmapped original types cannot be selected for display.
+
+    Returns
+    -------
+    None or Tuple[pd.DataFrame, Dict[str, List[str]], List[str]]
+        Merged composition, validated groups with deduplicated original member
+        names, and displayed group names. The table retains unmapped original
+        types as hidden inputs. Returns None when no usable groups or displayed
+        groups remain.
+
+    Raises
+    ------
+    ValueError
+        For invalid mapping types, empty/non-string group names, non-string
+        members, overlapping groups, reserved group names, or a group name
+        colliding with an unmapped original cell type.
+
+    Process logic
+    -------------
+    Validate and filter the mapping against original composition columns.
+    Sum original member columns simultaneously; groups cannot reference the
+    newly created groups. Remove consumed original types and append unmapped
+    types unchanged, preserving total composition. A new group cannot reuse an
+    unmapped type's name: for example, ``{"C": ["A", "B"]}`` conflicts when
+    original ``C`` remains, which would produce duplicate ``C`` columns.
+    Select only new positive-composition groups for display. Inputs, mappings
+    and NT scores are never modified; cleaning happens upstream. KDE and
+    histogram callers use this helper without loading count data.
+    """
+
+    if not isinstance(cell_type_merge_dict, dict):
+        raise ValueError("`cell_type_merge_dict` must be a dict mapping group names to lists of cell types.")
+
+    original_cell_types = set(ct_composition_df.columns)
+    merge_groups = {}
+    member_groups = {}
+    for group, members in cell_type_merge_dict.items():
+        if not isinstance(group, str) or not group.strip():
+            raise ValueError("Merge group names must be non-empty strings.")
+        if group in {"Niche_NTScore", "others"}:
+            raise ValueError(f"Merge group name `{group}` is reserved for plotting.")
+        if not isinstance(members, list) or any(not isinstance(member, str) for member in members):
+            raise ValueError(f"Members of merge group `{group}` must be a list of cell-type names.")
+
+        members = list(dict.fromkeys(members))
+        unknown_members = [member for member in members if member not in original_cell_types]
+        if unknown_members:
+            warning(f"Unknown cell types in merge group `{group}` ignored: {unknown_members}.")
+        valid_members = [member for member in members if member in original_cell_types]
+        if not valid_members:
+            warning(f"No valid cell types in merge group `{group}`. Skip this group.")
+            continue
+        for member in valid_members:
+            if member in member_groups:
+                raise ValueError(
+                    f"Cell type `{member}` belongs to multiple merge groups: "
+                    f"`{member_groups[member]}` and `{group}`."
+                )
+            member_groups[member] = group
+        merge_groups[group] = valid_members
+
+    if not merge_groups:
+        warning("No usable cell type merge groups. Skip cell type composition plot.")
+        return None
+
+    unmapped_cell_types = [cell_type for cell_type in ct_composition_df.columns if cell_type not in member_groups]
+    collisions = [group for group in merge_groups if group in unmapped_cell_types]
+    if collisions:
+        raise ValueError(f"Merge group names collide with unmapped cell types: {collisions}.")
+
+    merged_composition = pd.DataFrame(
+        {group: ct_composition_df[members].sum(axis=1) for group, members in merge_groups.items()},
+        index=ct_composition_df.index,
+    )
+    merged_composition = pd.concat([merged_composition, ct_composition_df[unmapped_cell_types]], axis=1)
+    positive_groups = [group for group in merge_groups if merged_composition[group].sum() > 0]
+    if cell_type_order is None:
+        shown_groups = sorted(
+            positive_groups,
+            key=lambda group: np.average(NT_score_df["Niche_NTScore"], weights=merged_composition[group]),
+        )
+    else:
+        shown_groups = select_and_order(items=positive_groups, order=cell_type_order, item_name="merged cell type")
+    if not shown_groups:
+        warning("No merged cell types to show. Skip cell type composition plot.")
+        return None
+    return merged_composition, merge_groups, shown_groups
+
+
+def _merge_cell_type_composition_plot_data(
+    ct_composition_df: pd.DataFrame,
+    NT_score_df: pd.DataFrame,
+    cell_type_merge_dict: Dict[str, List[str]],
+    cell_types_counts_df: pd.DataFrame,
+    cell_type_order: Optional[List[str]] = None,
+) -> Optional[Tuple[pd.DataFrame, pd.DataFrame, List[str]]]:
+    """Merge composition columns and required count rows for the violin plot.
+
+    Parameters
+    ----------
+    ct_composition_df :
+        pd.DataFrame, prevalidated, finite, non-negative composition values
+        indexed by observation ID, with original cell types as columns.
+    NT_score_df :
+        pd.DataFrame, finite ``Niche_NTScore`` values with the same ordered
+        observation index as ``ct_composition_df``.
+    cell_type_merge_dict :
+        Dict[str, List[str]], new group names mapped to original cell types.
+        Unknown members are reported and ignored; duplicate members within a
+        group are counted once. Groups cannot share valid source types.
+    cell_types_counts_df :
+        pd.DataFrame, required prevalidated ``count`` values indexed by all
+        original cell types. The AnaData wrapper supplies finite-score anchor
+        counts from metadata for cells or cell-type coding for spots.
+    cell_type_order :
+        Optional[List[str]], new groups to display in the requested order.
+        Defaults to positive-composition groups sorted by ascending weighted
+        mean NT score. Unmapped original types cannot be selected for display.
+
+    Returns
+    -------
+    None or Tuple[pd.DataFrame, pd.DataFrame, List[str]]
+        Merged composition, merged counts, and displayed group names. Both
+        tables retain unmapped original types as hidden inputs. Returns None
+        when no usable groups or displayed groups remain.
+
+    Raises
+    ------
+    ValueError
+        For invalid mappings as described by
+        ``_merge_cell_type_composition_columns``.
+
+    Process logic
+    -------------
+    Delegate mapping validation, composition aggregation and display selection
+    to ``_merge_cell_type_composition_columns``. Sum count rows using the same
+    validated, deduplicated member lists, then retain unmapped counts in the
+    merged composition column order. Inputs are never modified; count loading,
+    validation and cleaning happen in the AnaData wrapper before this helper.
+    """
+
+    merged_data = _merge_cell_type_composition_columns(
+        ct_composition_df=ct_composition_df,
+        NT_score_df=NT_score_df,
+        cell_type_merge_dict=cell_type_merge_dict,
+        cell_type_order=cell_type_order,
+    )
+    if merged_data is None:
+        return None
+    merged_composition, merge_groups, shown_groups = merged_data
+    unmapped_cell_types = [cell_type for cell_type in merged_composition.columns if cell_type not in merge_groups]
+    merged_counts = pd.DataFrame(
+        {"count": [cell_types_counts_df.loc[members, "count"].sum() for members in merge_groups.values()]},
+        index=pd.Index(list(merge_groups), name=cell_types_counts_df.index.name),
+    )
+    merged_counts = pd.concat([merged_counts, cell_types_counts_df.loc[unmapped_cell_types, ["count"]]])
+    return merged_composition, merged_counts, shown_groups
+
+
 def _add_others_to_cell_type_composition_plot_data(
     data: pd.DataFrame,
     all_cell_types: List[str],
@@ -1293,6 +1475,8 @@ def plot_violin_cell_type_composition_along_NT_score(
 def plot_violin_cell_type_composition_along_NT_score_from_anadata(
     ana_data: AnaData,
     cell_type_order: Optional[List[str]] = None,
+    *,
+    cell_type_merge_dict: Optional[Dict[str, List[str]]] = None,
     renormalize_shown: bool = False,
     palette: Optional[Union[List[str], Dict[str, str]]] = None,
     category_name: str = "Cell Type",
@@ -1311,7 +1495,6 @@ def plot_violin_cell_type_composition_along_NT_score_from_anadata(
     figsize: Optional[Tuple[float, float]] = None,
     show_grid: bool = False,
     eps: float = 1e-12,
-    *,
     order: Optional[List[str]] = None,  # deprecated alias
     show_categories: Optional[List[str]] = None,  # deprecated alias
 ) -> Optional[Tuple[plt.Figure, List[plt.Axes]]]:
@@ -1320,6 +1503,7 @@ def plot_violin_cell_type_composition_along_NT_score_from_anadata(
     Tables are validated, cleaned and aligned by observation ID before the
     base violin function is called. Non-finite NT-score rows are excluded from
     composition, density and count panels.
+    All parameters after ``cell_type_order`` are keyword-only.
 
     Parameters
     ----------
@@ -1332,10 +1516,24 @@ def plot_violin_cell_type_composition_along_NT_score_from_anadata(
         denominators when ``renormalize_shown=False``. Defaults to all valid
         types sorted by ascending weighted mean NT score. Takes priority over
         ``order`` and ``show_categories``.
+        When merging, names refer to new groups; unmapped original types cannot
+        be displayed individually.
+    cell_type_merge_dict :
+        Optional[Dict[str, List[str]]], keyword-only mapping from new group names
+        to original cell types. None preserves current behavior. After normal
+        preparation, sum member composition columns and anchor-cell/spot count
+        rows. Unknown members are warned about and ignored; empty groups are
+        skipped and duplicate members within a group are counted once.
+        Unmapped original types remain hidden denominator inputs. Reject invalid
+        mappings, overlapping groups, reserved names (``Niche_NTScore`` and
+        ``others``), and names colliding with unmapped types with ValueError.
+        If no usable displayed groups remain, warn and return None.
     renormalize_shown :
         bool, whether to normalize composition among shown cell types only. Defaults to False.
     palette :
         Optional[List[str] or Dict[str, str]], cell type color palette.
+        When merging, dict keys refer to new groups and list colors follow the
+        displayed group order.
     category_name :
         str, y-axis label for cell type categories.
     value_name :
@@ -1360,6 +1558,7 @@ def plot_violin_cell_type_composition_along_NT_score_from_anadata(
         ``max_violin_width`` and this scale. Missing dict entries default to 1.
         Scalar values apply to all shown cell types. Values must be finite
         numbers >= 1.
+        When merging, dict keys refer to new group names.
     show_violin_scale_bar :
         Optional[bool], whether to show scale bars indicating the
         actual composition represented by a standard ``max_violin_width``
@@ -1417,6 +1616,18 @@ def plot_violin_cell_type_composition_along_NT_score_from_anadata(
     )
     if cell_types_counts_df is None:
         return None
+
+    if cell_type_merge_dict is not None:
+        merged_data = _merge_cell_type_composition_plot_data(
+            ct_composition_df=ct_composition_df,
+            NT_score_df=NT_score_df,
+            cell_type_merge_dict=cell_type_merge_dict,
+            cell_type_order=cell_type_order,
+            cell_types_counts_df=cell_types_counts_df,
+        )
+        if merged_data is None:
+            return None
+        ct_composition_df, cell_types_counts_df, cell_type_order = merged_data
 
     return plot_violin_cell_type_composition_along_NT_score(
         ct_composition_df=ct_composition_df,
@@ -1585,13 +1796,14 @@ def plot_kde_cell_type_composition_along_NT_score(
 def plot_kde_cell_type_composition_along_NT_score_from_anadata(
     ana_data: AnaData,
     cell_type_order: Optional[List[str]] = None,
+    *,
+    cell_type_merge_dict: Optional[Dict[str, List[str]]] = None,
     renormalize_shown: bool = False,
     palette: Optional[Union[List[str], Dict[str, str]]] = None,
     bw_method: Any = None,
     grid_size: int = 400,
     figsize: Optional[Tuple[float, float]] = None,
     eps: float = 1e-12,
-    *,
     order: Optional[List[str]] = None,  # deprecated alias
     show_categories: Optional[List[str]] = None,  # deprecated alias
     **kwargs,
@@ -1601,6 +1813,7 @@ def plot_kde_cell_type_composition_along_NT_score_from_anadata(
     Validate, clean and align composition and score tables by observation ID
     before calling the base plot. Non-finite NT scores are removed and scores
     are reversed when ``ana_data.options.reverse`` is true.
+    All parameters after ``cell_type_order`` are keyword-only.
 
     Parameters
     ----------
@@ -1614,6 +1827,19 @@ def plot_kde_cell_type_composition_along_NT_score_from_anadata(
         omitted types are grouped as ``others`` at the end of the stack and
         legend. Defaults to all valid types sorted by ascending weighted mean
         NT score. Takes priority over ``order`` and ``show_categories``.
+        When merging, names refer to new groups; unmapped original types cannot
+        be displayed individually.
+    cell_type_merge_dict :
+        Optional[Dict[str, List[str]]], keyword-only mapping from new group names
+        to original cell types. None preserves current behavior. After normal
+        preparation, sum member composition columns. Unknown members are warned
+        about and ignored; empty groups are skipped and repeated members within
+        a group are counted once. Only new groups are displayed individually.
+        With ``renormalize_shown=False``, unmapped types and unselected groups
+        become gray ``others``; with True, normalize only displayed groups.
+        Reject invalid mappings, overlaps, reserved names (``Niche_NTScore`` and
+        ``others``), and names colliding with unmapped types with ValueError.
+        If no usable displayed groups remain, warn and return None.
     renormalize_shown :
         bool, whether to normalize composition among shown cell types only.
         Defaults to False. When the resolved display list is a subset, False adds
@@ -1623,6 +1849,8 @@ def plot_kde_cell_type_composition_along_NT_score_from_anadata(
         Optional[List[str] or Dict[str, str]], cell type color palette. If
         ``others`` is auto-generated, it is forced to a neutral gray that avoids
         displayed cell-type colors when possible.
+        When merging, dict keys refer to new groups and list colors follow the
+        displayed group order.
     bw_method :
         Optional, bandwidth method passed to ``scipy.stats.gaussian_kde``.
     grid_size :
@@ -1658,6 +1886,17 @@ def plot_kde_cell_type_composition_along_NT_score_from_anadata(
     if prepared_data is None:
         return None
     ct_composition_df, NT_score_df = prepared_data
+
+    if cell_type_merge_dict is not None:
+        merged_data = _merge_cell_type_composition_columns(
+            ct_composition_df=ct_composition_df,
+            NT_score_df=NT_score_df,
+            cell_type_merge_dict=cell_type_merge_dict,
+            cell_type_order=cell_type_order,
+        )
+        if merged_data is None:
+            return None
+        ct_composition_df, _, cell_type_order = merged_data
 
     return plot_kde_cell_type_composition_along_NT_score(
         ct_composition_df=ct_composition_df,
@@ -1837,12 +2076,13 @@ def plot_hist_cell_type_composition_along_NT_score(
 def plot_hist_cell_type_composition_along_NT_score_from_anadata(
     ana_data: AnaData,
     cell_type_order: Optional[List[str]] = None,
+    *,
+    cell_type_merge_dict: Optional[Dict[str, List[str]]] = None,
     renormalize_shown: bool = False,
     palette: Optional[Union[List[str], Dict[str, str]]] = None,
     bins: Any = 20,
     figsize: Optional[Tuple[float, float]] = None,
     eps: float = 1e-12,
-    *,
     order: Optional[List[str]] = None,  # deprecated alias
     show_categories: Optional[List[str]] = None,  # deprecated alias
     **kwargs,
@@ -1852,6 +2092,7 @@ def plot_hist_cell_type_composition_along_NT_score_from_anadata(
     Validate, clean and align composition and score tables by observation ID
     before calling the base plot. Non-finite NT scores are removed and scores
     are reversed when ``ana_data.options.reverse`` is true.
+    All parameters after ``cell_type_order`` are keyword-only.
 
     Parameters
     ----------
@@ -1865,6 +2106,19 @@ def plot_hist_cell_type_composition_along_NT_score_from_anadata(
         omitted types are grouped as ``others`` at the end of the stack and
         legend. Defaults to all valid types sorted by ascending weighted mean
         NT score. Takes priority over ``order`` and ``show_categories``.
+        When merging, names refer to new groups; unmapped original types cannot
+        be displayed individually.
+    cell_type_merge_dict :
+        Optional[Dict[str, List[str]]], keyword-only mapping from new group names
+        to original cell types. None preserves current behavior. After normal
+        preparation, sum member composition columns. Unknown members are warned
+        about and ignored; empty groups are skipped and repeated members within
+        a group are counted once. Only new groups are displayed individually.
+        With ``renormalize_shown=False``, unmapped types and unselected groups
+        become gray ``others``; with True, normalize only displayed groups.
+        Reject invalid mappings, overlaps, reserved names (``Niche_NTScore`` and
+        ``others``), and names colliding with unmapped types with ValueError.
+        If no usable displayed groups remain, warn and return None.
     renormalize_shown :
         bool, whether to normalize composition among shown cell types only.
         Defaults to False. When the resolved display list is a subset, False adds
@@ -1874,6 +2128,8 @@ def plot_hist_cell_type_composition_along_NT_score_from_anadata(
         Optional[List[str] or Dict[str, str]], cell type color palette. If
         ``others`` is auto-generated, it is forced to a neutral gray that avoids
         displayed cell-type colors when possible.
+        When merging, dict keys refer to new groups and list colors follow the
+        displayed group order.
     bins :
         Histogram bins passed to ``numpy.histogram_bin_edges``.
     figsize :
@@ -1908,6 +2164,17 @@ def plot_hist_cell_type_composition_along_NT_score_from_anadata(
     if prepared_data is None:
         return None
     ct_composition_df, NT_score_df = prepared_data
+
+    if cell_type_merge_dict is not None:
+        merged_data = _merge_cell_type_composition_columns(
+            ct_composition_df=ct_composition_df,
+            NT_score_df=NT_score_df,
+            cell_type_merge_dict=cell_type_merge_dict,
+            cell_type_order=cell_type_order,
+        )
+        if merged_data is None:
+            return None
+        ct_composition_df, _, cell_type_order = merged_data
 
     return plot_hist_cell_type_composition_along_NT_score(
         ct_composition_df=ct_composition_df,
