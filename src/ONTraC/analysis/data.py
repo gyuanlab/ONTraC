@@ -371,6 +371,19 @@ class AnaData:
         return self._cell_type_codes
 
     @property
+    def cell_type_coding_df(self) -> DataFrame:
+        """Load one-hot-like cell-type coding matrix as a DataFrame.
+
+        Returns
+        -------
+        DataFrame
+            Table with shape ``(n_cells_or_spots, n_cell_types)``.
+        """
+        if getattr(self, "_cell_type_coding_df", None) is None:
+            self._cell_type_coding_df = pd.read_csv(f"{self.options.NN_dir}/ct_coding.csv", index_col=0)
+        return self._cell_type_coding_df
+
+    @property
     def cell_type_coding(self) -> np.ndarray:
         """Load one-hot-like cell-type coding matrix.
 
@@ -379,9 +392,7 @@ class AnaData:
         np.ndarray
             Matrix with shape ``(n_cells_or_spots, n_cell_types)``.
         """
-        if getattr(self, "_cell_type_coding", None) is None:
-            self._cell_type_coding = pd.read_csv(f"{self.options.NN_dir}/ct_coding.csv", index_col=0).values
-        return self._cell_type_coding
+        return self.cell_type_coding_df.values
 
     def _load_cell_type_composition(self) -> None:
         """Load per-cell (or per-spot) cell-type composition across all samples.

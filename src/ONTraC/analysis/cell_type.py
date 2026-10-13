@@ -16,11 +16,11 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import matplotlib as mpl
 import numpy as np
 import pandas as pd
+import warnings
 
 mpl.rcParams["pdf.fonttype"] = 42
 mpl.rcParams["ps.fonttype"] = 42
 mpl.rcParams["font.family"] = "Arial"
-
 
 def plot_spatial_cell_type_distribution_dataset(
     data_df: pd.DataFrame,
@@ -213,7 +213,35 @@ def _count_weighted_kde(
     bw_method: Any = None,
     fallback_sigma: Optional[float] = None,
 ) -> np.ndarray:
-    """Return a count-weighted density on ``x_grid``."""
+    """Estimate a count-weighted one-dimensional density on a fixed grid.
+
+    Parameters
+    ----------
+    values :
+        np.ndarray, NT-score values used as KDE observations.
+    x_grid :
+        np.ndarray, x coordinates where the density is evaluated.
+    weights :
+        Optional[np.ndarray], non-negative observation weights. If None, each
+        value contributes weight 1.
+    bw_method :
+        Optional bandwidth method passed to ``scipy.stats.gaussian_kde``.
+    fallback_sigma :
+        Optional[float], Gaussian standard deviation used when KDE cannot be
+        fit because the input has fewer than two distinct finite values.
+
+    Returns
+    -------
+    np.ndarray
+        Density evaluated at ``x_grid`` and scaled by total input weight.
+
+    Process logic
+    -------------
+    Non-finite values, non-finite weights and non-positive weights are removed.
+    For valid inputs with at least two distinct values, weighted
+    ``gaussian_kde`` is used and multiplied by total weight so the density
+    represents abundance rather than probability. Singleton or identical-value
+    inputs use a Gaussian fallback centered on each valid value."""
 
     values = np.asarray(values, dtype=float)
     if weights is None:
@@ -243,56 +271,193 @@ def _count_weighted_kde(
     return density / (fallback_sigma * np.sqrt(2 * np.pi))
 
 
-def _prepare_cell_type_composition_plot_data(
-    data_df: pd.DataFrame,
-    value_col: str = "Cell_NTScore",
-    cell_types: Optional[List[str]] = None,
+def _resolve_cell_type_composition_order(
+    cell_type_order: Optional[List[str]] = None,
     order: Optional[List[str]] = None,
     show_categories: Optional[List[str]] = None,
+) -> Optional[List[str]]:
+    """Resolve the display subset and order, warning about deprecated aliases.
+
+    Parameters
+    ----------
+    cell_type_order :
+        Optional[List[str]], cell types to display in the requested order.
+    order :
+        Optional[List[str]], deprecated alias with second-highest priority.
+    show_categories :
+        Optional[List[str]], deprecated alias with lowest priority.
+
+    Returns
+    -------
+    Optional[List[str]]
+        The highest-priority non-None list, including an explicitly empty list,
+        or None to use the plot's default ordering of all valid cell types.
+
+    Process logic
+    -------------
+    Emit a DeprecationWarning for every supplied deprecated alias, even if it
+    is overridden. Resolve priority as ``cell_type_order``, then ``order``,
+    then ``show_categories``. Lower-priority lists do not filter the result.
+    Warnings point to the caller of the public plotting function.
+    """
+
+    for name, value in (("order", order), ("show_categories", show_categories)):
+        if value is not None:
+            warnings.warn(
+                f"`{name}` is deprecated; use `cell_type_order` to select cell types "
+                "and set their display order. Priority is `cell_type_order` > "
+                "`order` > `show_categories`.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+
+    if cell_type_order is not None:
+        return cell_type_order
+    if order is not None:
+        return order
+    return show_categories
+
+
+def _clean_cell_type_composition_nt_score_data(
+    ct_composition_df: pd.DataFrame,
+    NT_score_df: pd.DataFrame,
+    value_col: str = "Niche_NTScore",
+    plot_name: str = "cell type composition plot",
+) -> Optional[Tuple[pd.DataFrame, pd.DataFrame]]:
+    """Clean composition values and align finite NT scores by observation ID.
+
+    Parameters
+    ----------
+    ct_composition_df :
+        pd.DataFrame, observation-by-cell-type composition table.
+    NT_score_df :
+        pd.DataFrame, NT scores indexed by observation ID. Row order may differ
+        from ``ct_composition_df``; missing observations are excluded.
+    value_col :
+        str, NT-score column to retain.
+    plot_name :
+        str, plot description used in warning messages.
+
+    Returns
+    -------
+    None or Tuple[pd.DataFrame, pd.DataFrame]
+        Separate numeric composition and score tables with identical ordered
+        indices. Returns None for missing columns, ambiguous indices or no
+        finite scores or positive composition.
+
+    Process logic
+    -------------
+    Require unique, non-missing observation IDs and unique composition columns.
+    Reindex scores to composition IDs, coerce scores to numeric, and remove rows
+    with missing or infinite scores from both tables. Coerce composition values
+    to numeric, replace missing or infinite values with zero, and clip negative
+    values to zero. Inputs are copied and never modified.
+    """
+
+    if value_col not in NT_score_df.columns:
+        warning(f"No `{value_col}` column found. Skip {plot_name}.")
+        return None
+    if ct_composition_df.shape[1] == 0:
+        warning(f"No cell type composition columns found. Skip {plot_name}.")
+        return None
+    if (
+        not ct_composition_df.index.is_unique
+        or not NT_score_df.index.is_unique
+        or ct_composition_df.index.hasnans
+        or NT_score_df.index.hasnans
+        or not ct_composition_df.columns.is_unique
+        or not NT_score_df.columns.is_unique
+    ):
+        warning(f"Observation IDs and column names must be unambiguous. Skip {plot_name}.")
+        return None
+
+    scores = pd.to_numeric(NT_score_df[value_col].reindex(ct_composition_df.index), errors="coerce")
+    scores = pd.Series(
+        scores.to_numpy(dtype=float, na_value=np.nan), index=ct_composition_df.index, name=value_col,
+    )
+    finite_scores = np.isfinite(scores.to_numpy())
+    if not finite_scores.any():
+        warning(f"No finite NT score data found. Skip {plot_name}.")
+        return None
+
+    composition = (
+        ct_composition_df.loc[finite_scores]
+        .apply(pd.to_numeric, errors="coerce")
+        .replace([np.inf, -np.inf], np.nan)
+        .fillna(0)
+        .clip(lower=0)
+    )
+    if not (composition.sum(axis=0) > 0).any():
+        warning(f"No positive cell type composition values found. Skip {plot_name}.")
+        return None
+    return composition, scores.loc[finite_scores].to_frame()
+
+
+def _prepare_cell_type_composition_plot_data(
+    ct_composition_df: pd.DataFrame,
+    NT_score_df: pd.DataFrame,
+    value_col: str = "Niche_NTScore",
+    cell_type_order: Optional[List[str]] = None,
     default_order_by: str = "abundance",
     max_cell_types: int = 100,
     plot_name: str = "cell type composition plot",
 ) -> Optional[Tuple[pd.DataFrame, List[str], List[str]]]:
-    """Validate wide cell-type composition data and choose plotted cell types."""
+    """Choose displayed cell types from prevalidated composition and score data.
 
-    if value_col not in data_df.columns:
-        warning(f"No `{value_col}` column found. Skip {plot_name}.")
-        return None
+    Parameters
+    ----------
+    ct_composition_df :
+        pd.DataFrame, cleaned, finite, non-negative composition values with one
+        cell type per column and one observation per row. Contains no score or
+        metadata columns.
+    NT_score_df :
+        pd.DataFrame, finite numeric NT scores with the same ordered observation
+        index as ``ct_composition_df``.
+    value_col :
+        str, name of the NT-score column.
+    cell_type_order :
+        Optional[List[str]], cell types to display in the requested order.
+        If None, show all valid cell types using ``default_order_by``.
+    default_order_by :
+        str, fallback ordering rule when ``cell_type_order`` is None. Supported values are
+        ``"mean_nt_score"`` and ``"abundance"``.
+    max_cell_types :
+        int, maximum number of displayed cell types before the plot is skipped.
+    plot_name :
+        str, human-readable plot name used in warning messages.
 
-    candidate_cell_types = (
-        [cell_type for cell_type in cell_types if cell_type != value_col]
-        if cell_types is not None
-        else [column for column in data_df.columns if column != value_col]
-    )
-    candidate_cell_types = [cell_type for cell_type in candidate_cell_types if cell_type in data_df.columns]
-    if len(candidate_cell_types) == 0:
-        warning(f"No cell type composition columns found. Skip {plot_name}.")
-        return None
+    Returns
+    -------
+    None or Tuple[pd.DataFrame, List[str], List[str]]
+        A data frame containing ``value_col`` and all positive cell-type
+        columns, the full valid cell-type list, and the displayed cell-type
+        list. Returns None when no displayed types remain or the display limit
+        is exceeded.
 
-    composition_df = data_df[candidate_cell_types].apply(pd.to_numeric, errors="coerce").fillna(0).clip(lower=0)
-    data = composition_df.copy()
-    data[value_col] = pd.to_numeric(data_df[value_col], errors="coerce")
-    data = data.dropna(subset=[value_col])
-    if data.empty:
-        warning(f"No valid NT score data found. Skip {plot_name}.")
-        return None
+    Process logic
+    -------------
+    Data checks, alignment and cleaning are the caller's responsibility. Drop
+    zero-abundance types from display consideration, then apply the requested
+    subset and order or the default sorting rule. Retain every positive type in
+    the returned table and denominator list, including hidden types.
+    """
 
-    valid_cell_types = [cell_type for cell_type in candidate_cell_types if data[cell_type].sum() > 0]
+    data = ct_composition_df.copy()
+    data[value_col] = NT_score_df[value_col]
+    valid_cell_types = [cell_type for cell_type in ct_composition_df.columns if data[cell_type].sum() > 0]
     if len(valid_cell_types) == 0:
         warning(f"No positive cell type composition values found. Skip {plot_name}.")
         return None
 
-    shown_cell_types = select_and_order(items=valid_cell_types, order=show_categories)
-
-    if order is None and default_order_by == "mean_nt_score":
+    if cell_type_order is None and default_order_by == "mean_nt_score":  # rank by mean NT score weighted by composition
         shown_cell_types = sorted(
-            shown_cell_types,
+            valid_cell_types,
             key=lambda cell_type: np.average(data[value_col], weights=data[cell_type]),
         )
-    elif order is None:
-        shown_cell_types = sorted(shown_cell_types, key=lambda cell_type: data[cell_type].sum(), reverse=True)
+    elif cell_type_order is None:
+        shown_cell_types = sorted(valid_cell_types, key=lambda cell_type: data[cell_type].sum(), reverse=True)
     else:
-        shown_cell_types = select_and_order(items=shown_cell_types, order=order)
+        shown_cell_types = select_and_order(items=valid_cell_types, order=cell_type_order, item_name="cell type")
 
     if len(shown_cell_types) == 0:
         warning(f"No cell types to show. Skip {plot_name}.")
@@ -304,16 +469,38 @@ def _prepare_cell_type_composition_plot_data(
     return data[[value_col] + valid_cell_types], valid_cell_types, shown_cell_types
 
 
-def _prepare_cell_type_composition_nt_score_data(
+def _prepare_cell_type_composition_nt_score_data_from_anadata(
     ana_data: AnaData,
-) -> Optional[Tuple[pd.DataFrame, List[str]]]:
-    """Build all valid cell-type composition columns plus ``Niche_NTScore`` from ``AnaData``."""
+) -> Optional[Tuple[pd.DataFrame, pd.DataFrame]]:
+    """Load, validate and clean AnaData composition and niche-level NT scores.
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData, analysis container providing ``raw_cell_type_composition``,
+        ``cell_type_codes`` and ``NT_score``.
+
+    Returns
+    -------
+    None or Tuple[pd.DataFrame, pd.DataFrame]
+        A composition-only table and a ``Niche_NTScore`` table with identical
+        ordered observation indices. Returns None when sources are missing,
+        cell-type schemas disagree, or no usable data remain.
+
+    Process logic
+    -------------
+    Ignore the optional ``Sample`` metadata column and require composition
+    columns to match the coded cell types. Reorder columns to the codes, clean
+    and align tables by observation ID, and remove non-finite score rows.
+    Composition row sums above one (beyond floating-point tolerance) are
+    rejected. Reverse cleaned scores with ``1 - score`` when requested.
+    """
 
     if ana_data.NT_score is None:
         warning("No NT score data found. Skip cell type composition along NT score visualization.")
         return None
-    if "Cell_NTScore" not in ana_data.NT_score.columns:
-        warning("No `Cell_NTScore` column found. Skip cell type composition along NT score visualization.")
+    if "Niche_NTScore" not in ana_data.NT_score.columns:
+        warning("No `Niche_NTScore` column found. Skip cell type composition along NT score visualization.")
         return None
 
     try:
@@ -330,32 +517,74 @@ def _prepare_cell_type_composition_nt_score_data(
         warning("No cell type codes found. Skip cell type composition along NT score visualization.")
         return None
 
-    selected_cell_types = [
-        cell_type for cell_type in cell_type_codes["Cell_Type"].tolist() if cell_type in raw_cell_type_composition
-    ]
-    if len(selected_cell_types) == 0:
-        warning("No valid cell type composition columns found. Skip cell type composition along NT score visualization.")
+    cell_types = pd.Index(cell_type_codes["Cell_Type"])
+    composition_columns = raw_cell_type_composition.columns.drop("Sample", errors="ignore")
+    if (
+        len(cell_types) == 0
+        or cell_types.hasnans
+        or not cell_types.is_unique
+        or not composition_columns.is_unique
+        or set(cell_types) != set(composition_columns)
+    ):
+        warning(
+            "Mismatch between cell type codes and raw composition columns. Skip cell type composition along NT score visualization."
+        )
         return None
 
-    data_df = raw_cell_type_composition[selected_cell_types].copy()
-    cell_nt_score = ana_data.NT_score["Cell_NTScore"]
+    cleaned = _clean_cell_type_composition_nt_score_data(
+        ct_composition_df=raw_cell_type_composition[cell_types.tolist()],
+        NT_score_df=ana_data.NT_score,
+        plot_name="cell type composition along NT score visualization",
+    )
+    if cleaned is None:
+        return None
+    composition, scores = cleaned
+    if (composition.sum(axis=1) > 1 + 1e-8).any():
+        warning("Composition row sums exceed one. Skip cell type composition along NT score visualization.")
+        return None
     if getattr(ana_data.options, "reverse", False):
-        cell_nt_score = 1 - cell_nt_score
-    cell_nt_score = cell_nt_score.rename("Niche_NTScore")
-    data_df = data_df.join(cell_nt_score)
-    return data_df, selected_cell_types
+        scores = 1 - scores
+    return composition, scores
 
 
 def _add_others_to_cell_type_composition_plot_data(
     data: pd.DataFrame,
     all_cell_types: List[str],
     shown_cell_types: List[str],
-    show_categories: Optional[List[str]] = None,
+    cell_type_order: Optional[List[str]] = None,
     others_name: str = "others",
 ) -> Tuple[pd.DataFrame, List[str], List[str]]:
-    """Group hidden cell types into ``others`` when plotting a selected subset."""
+    """Collapse hidden cell types into an ``others`` composition column.
 
-    if show_categories is None:
+    Parameters
+    ----------
+    data :
+        pd.DataFrame, cleaned composition data containing all cell-type columns.
+    all_cell_types :
+        List[str], all valid cell types currently used as composition
+        denominators.
+    shown_cell_types :
+        List[str], cell types selected for display.
+    cell_type_order :
+        Optional[List[str]], resolved display subset and order. If None, no collapse
+        is needed.
+    others_name :
+        str, name for the collapsed hidden-category column.
+
+    Returns
+    -------
+    Tuple[pd.DataFrame, List[str], List[str]]
+        Updated data frame, updated denominator cell-type list and updated
+        displayed cell-type list.
+
+    Process logic
+    -------------
+    When ``cell_type_order`` hides valid cell types, their row-wise composition
+    values are summed into ``others``. The updated denominator list is changed to
+    the displayed groups so KDE and histogram plots preserve total displayed
+    composition without keeping hidden columns in the stack."""
+
+    if cell_type_order is None:
         return data, all_cell_types, shown_cell_types
 
     hidden_cell_types = [cell_type for cell_type in all_cell_types if cell_type not in shown_cell_types]
@@ -380,7 +609,31 @@ def _validate_cell_type_composition_palette(
     others_name: str = "others",
     force_others_gray: bool = False,
 ) -> Dict[str, str]:
-    """Validate a composition palette and force auto-generated ``others`` to neutral gray."""
+    """Validate colors for composition KDE/hist plots and handle ``others``.
+
+    Parameters
+    ----------
+    cell_types :
+        List[str], displayed cell types, possibly including ``others``.
+    palette :
+        Optional[List[str] or Dict[str, str]], user-provided palette forwarded
+        to ``validate_cell_type_palette`` for real cell types.
+    others_name :
+        str, name of the auto-generated hidden-category group.
+    force_others_gray :
+        bool, whether to override the color of ``others`` with a neutral gray.
+
+    Returns
+    -------
+    Dict[str, str]
+        Mapping from displayed group name to color.
+
+    Process logic
+    -------------
+    Normal cell types use the standard ONTraC palette validation. When
+    ``others`` is auto-generated, real cell types are validated first, then the
+    first neutral gray not already used by those colors is assigned to
+    ``others``. If every fallback gray conflicts, ``#808080`` is used."""
 
     if others_name not in cell_types or not force_others_gray:
         return validate_cell_type_palette(cell_types=cell_types, palette=palette)
@@ -417,7 +670,43 @@ def _calculate_cell_type_composition_density(
     renormalize_shown: bool,
     eps: float,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Calculate weighted NT-score density and cell-type composition density."""
+    """Calculate NT-score density and cell-type composition along the score axis.
+
+    Parameters
+    ----------
+    data_df :
+        pd.DataFrame, cleaned composition data containing ``value_col`` and all
+        cell-type columns.
+    value_col :
+        str, NT-score column used as the x-axis.
+    all_cell_types :
+        List[str], cell types contributing to the denominator when
+        ``renormalize_shown`` is False.
+    shown_cell_types :
+        List[str], cell types returned in the composition matrix.
+    bw_method :
+        Optional bandwidth method for weighted KDE.
+    grid_size :
+        int, number of points in the NT-score grid.
+    renormalize_shown :
+        bool, whether to normalize only among ``shown_cell_types``.
+    eps :
+        float, denominator offset that avoids division by zero.
+
+    Returns
+    -------
+    Tuple[np.ndarray, np.ndarray, np.ndarray]
+        ``x_grid``, total weighted density over all cell types, and a matrix of
+        shown-cell-type composition values with shape
+        ``(len(shown_cell_types), grid_size)``.
+
+    Process logic
+    -------------
+    A padded NT-score grid is built from the finite score range. Each cell type
+    gets a count-weighted KDE using its composition as weights. Shown densities
+    are divided either by their own sum or by the sum across all denominator
+    cell types. A separate total-density curve is computed from row-wise total
+    composition across ``all_cell_types``."""
 
     values = data_df[value_col].to_numpy(dtype=float)
     x_min = data_df[value_col].min()
@@ -461,7 +750,31 @@ def _cell_type_composition_legend_layout(
     figsize: Optional[Tuple[float, float]] = None,
     max_legend_rows: int = 12,
 ) -> Tuple[int, Tuple[float, float]]:
-    """Return legend columns and a figure size large enough for the legend."""
+    """Choose legend columns and the minimum figure size needed for the legend.
+
+    Parameters
+    ----------
+    n_cell_types :
+        int, number of legend entries.
+    base_figsize :
+        Tuple[float, float], default figure size before legend expansion.
+    figsize :
+        Optional[Tuple[float, float]], user-provided figure size treated as a
+        lower bound rather than a hard cap.
+    max_legend_rows :
+        int, target maximum number of legend rows per column.
+
+    Returns
+    -------
+    Tuple[int, Tuple[float, float]]
+        Number of legend columns and resolved figure size.
+
+    Process logic
+    -------------
+    The legend column count is ``ceil(n_cell_types / max_legend_rows)`` with a
+    minimum of one column. Width grows with extra columns and height grows with
+    legend rows. If the caller supplied ``figsize``, each dimension is expanded
+    only when the computed minimum is larger."""
 
     legend_ncol = max(1, int(np.ceil(n_cell_types / max_legend_rows)))
     legend_rows = max(1, int(np.ceil(n_cell_types / legend_ncol)))
@@ -475,7 +788,25 @@ def _cell_type_composition_legend_layout(
 
 
 def _cell_type_composition_entity_labels(ana_data: AnaData) -> Tuple[str, str]:
-    """Return top-density and count-axis labels for AnaData resolution."""
+    """Return default aggregate labels for cell- or spot-level AnaData plots.
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData, analysis container whose metadata index name identifies the
+        spatial resolution.
+
+    Returns
+    -------
+    Tuple[str, str]
+        Y-axis label for the top density panel and x-axis label for the right
+        count panel.
+
+    Process logic
+    -------------
+    ``Cell_ID`` metadata uses cell-oriented labels, ``Spot_ID`` metadata uses
+    spot-oriented labels and unknown index names fall back to cell labels with a
+    warning."""
 
     if ana_data.meta_data_df.index.name == 'Cell_ID':
         return "All cells", "Number of cells"
@@ -486,11 +817,151 @@ def _cell_type_composition_entity_labels(ana_data: AnaData) -> Tuple[str, str]:
         return "All cells", "Number of cells"
 
 
+def _finite_nt_score_index(data_df: pd.DataFrame, value_col: str) -> pd.Index:
+    """Return indices of rows with finite NT-score values.
+
+    Parameters
+    ----------
+    data_df :
+        pd.DataFrame, table containing the NT-score column.
+    value_col :
+        str, NT-score column name.
+
+    Returns
+    -------
+    pd.Index
+        Row index values whose score can be coerced to a finite float. If
+        ``value_col`` is absent, an empty index with the same index type is
+        returned.
+
+    Process logic
+    -------------
+    Scores are coerced with ``pd.to_numeric(errors="coerce")`` and filtered
+    with ``np.isfinite`` so ``NaN``, ``inf`` and ``-inf`` are excluded."""
+
+    if value_col not in data_df.columns:
+        return data_df.index[:0]
+    nt_score = pd.to_numeric(data_df[value_col], errors="coerce")
+    return data_df.index[np.isfinite(nt_score.to_numpy(dtype=float))]
+
+
+def _calculate_cell_type_count_bar_values_from_anadata(
+    ana_data: AnaData,
+    cell_types: List[str],
+    valid_index: Optional[pd.Index] = None,
+) -> Optional[pd.DataFrame]:
+    """Calculate default right-panel violin count bars from AnaData.
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData, source of metadata, cell-type codes and spot-level coding.
+    cell_types :
+        List[str], ordered cell types expected by the composition plot.
+    valid_index :
+        Optional[pd.Index], rows retained after NT-score filtering. If None, all
+        metadata rows are counted.
+
+    Returns
+    -------
+    Optional[pd.DataFrame]
+        A finite, non-negative ``count`` column indexed by ``cell_types``.
+        Returns None when metadata or coding is unavailable or ambiguous;
+        callers then skip the violin plot rather than substitute density sums.
+
+    Process logic
+    -------------
+    The valid index is intersected with metadata rows. Spot-level data sums
+    ``ana_data.cell_type_coding_df`` across valid spots using cell-type names
+    and observation IDs for alignment. Coding indices and columns are checked
+    against metadata and cell-type codes, then numeric values are cleaned.
+    Cell-level data counts
+    ``meta_data_df["Cell_Type"]`` across valid cells. Values are reindexed to
+    the plot cell-type order and missing cell types receive zero."""
+
+    if not ana_data.meta_data_df.index.is_unique or ana_data.meta_data_df.index.hasnans:
+        warning("Metadata observation IDs must be unique and non-missing. Skip cell type count bar.")
+        return None
+    if valid_index is None:
+        valid_index = ana_data.meta_data_df.index
+    else:
+        valid_index = pd.Index(valid_index)
+        valid_index = valid_index[valid_index.isin(ana_data.meta_data_df.index)]
+
+    if len(valid_index) == 0:
+        warning("No finite NT-score rows found for cell type count bar.")
+        return None
+
+    spatial_res = getattr(ana_data.options, "spatial_res", None)
+
+    if spatial_res == "spot" or ana_data.meta_data_df.index.name == "Spot_ID":
+        try:
+            cell_type_codes = ana_data.cell_type_codes
+            cell_type_coding = ana_data.cell_type_coding_df
+        except (FileNotFoundError, ValueError) as e:
+            warning(f"Cannot load cell type coding for spot-level count bar: {e}")
+            return None
+
+        cell_type_names = cell_type_codes["Cell_Type"].tolist()
+        if (
+            cell_type_coding.shape != (ana_data.meta_data_df.shape[0], len(cell_type_names))
+            or not cell_type_coding.index.is_unique
+            or not cell_type_coding.columns.is_unique
+            or not ana_data.meta_data_df.index.isin(cell_type_coding.index).all()
+            or set(cell_type_coding.columns) != set(cell_type_names)
+        ):
+            warning(
+                "Cell type coding does not match metadata IDs and cell type codes. Skip cell type count bar."
+            )
+            return None
+
+        coding = (
+            cell_type_coding.loc[valid_index, cell_type_names]
+            .apply(pd.to_numeric, errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .fillna(0)
+            .clip(lower=0)
+        )
+        return coding.sum(axis=0).reindex(cell_types, fill_value=0).to_frame(name="count")
+
+    # cell-level data counts the `Cell_Type` column in metadata.
+    if "Cell_Type" not in ana_data.meta_data_df.columns:
+        warning("No `Cell_Type` column found in metadata. Skip cell type count bar.")
+        return None
+
+    return (
+        ana_data.meta_data_df.loc[valid_index, "Cell_Type"]
+        .value_counts()
+        .reindex(cell_types, fill_value=0)
+        .to_frame(name="count")
+    )
+
+
 def _resolve_violin_width_scale(
     shown_cell_types: List[str],
     violin_width_scale: Optional[Union[float, Dict[str, float]]] = None,
 ) -> Dict[str, float]:
-    """Resolve per-cell-type violin width scale factors."""
+    """Resolve and validate direct per-cell-type violin width scales.
+
+    Parameters
+    ----------
+    shown_cell_types :
+        List[str], cell types displayed by the violin plot.
+    violin_width_scale :
+        Optional[Union[float, Dict[str, float]]], None for all scales 1, a
+        scalar applied to all shown cell types, or a dict mapping cell type name
+        to scale. Missing dict entries default to 1.
+
+    Returns
+    -------
+    Dict[str, float]
+        Width scale for each shown cell type.
+
+    Process logic
+    -------------
+    Dict keys must be strings and all scale values must be finite numbers
+    greater than or equal to 1. The returned factors are direct multipliers used
+    in ``composition * max_violin_width * scale``; they are not normalized."""
 
     if violin_width_scale is None:
         raw_scales = {cell_type: 1.0 for cell_type in shown_cell_types}
@@ -520,17 +991,33 @@ def _resolve_violin_width_scale(
 
 
 def _format_violin_scale_label(scale: float) -> str:
-    """Format the actual composition represented by one scale-bar half-height."""
+    """Format the composition represented by the scale-bar reference width.
+
+    Parameters
+    ----------
+    scale :
+        float, direct violin width scale for one cell type.
+
+    Returns
+    -------
+    str
+        Percentage label equal to ``100 / scale`` with trailing zeros removed.
+
+    Process logic
+    -------------
+    A scale of 1 means the reference half-height represents 100% composition,
+    while a scale of 10 means the same reference height represents 10% actual
+    composition."""
 
     return f"{100 / scale:.2f}".rstrip("0").rstrip(".") + "%"
 
 
 def plot_violin_cell_type_composition_along_NT_score(
-    data_df: pd.DataFrame,
+    ct_composition_df: pd.DataFrame,
+    NT_score_df: pd.DataFrame,
+    cell_types_counts_df: pd.DataFrame,
     value_col: str = "Niche_NTScore",
-    cell_types: Optional[List[str]] = None,
-    order: Optional[List[str]] = None,
-    show_categories: Optional[List[str]] = None,
+    cell_type_order: Optional[List[str]] = None,
     renormalize_shown: bool = False,
     palette: Optional[Union[List[str], Dict[str, str]]] = None,
     category_name: str = "Cell Type",
@@ -551,21 +1038,31 @@ def plot_violin_cell_type_composition_along_NT_score(
     eps: float = 1e-12,
     output_file_path: Optional[Union[str, Path]] = None,
 ) -> Optional[Tuple[plt.Figure, List[plt.Axes]]]:
-    """Plot cell type composition along NT score as count-weighted composition violins.
+    """Plot composition violins from prevalidated composition, score and count tables.
+
+    This function trusts its input tables. Perform data checks, cleaning and
+    index alignment before calling it, or use the AnaData wrapper.
 
     Parameters
     ----------
-    data_df :
-        pd.DataFrame, wide cell type composition data with an NT-score column.
+    ct_composition_df :
+        pd.DataFrame, finite, non-negative cell type composition data with no
+        NT-score or metadata columns. Rows are observations and columns are
+        cell types. Hidden cell types must remain present for full denominators.
+    NT_score_df :
+        pd.DataFrame, finite numeric NT scores. Must have the same ordered
+        observation index as ``ct_composition_df``.
+    cell_types_counts_df :
+        pd.DataFrame, table containing cell type counts for the right-panel
+        bar plot. Its index must match the columns in ``ct_composition_df``.
+        Column ``count`` must contain finite, non-negative numeric values.
     value_col :
-        str, column storing spatial trajectory values (Niche_NTScore).
-    cell_types :
-        Optional[List[str]], cell type composition columns to use.
-    order :
-        Optional[List[str]], cell type order to show. Defaults to ascending
-        weighted mean NT score.
-    show_categories :
-        Optional[List[str]], subset of cell types to show in the composition and count panels.
+        str, column storing spatial trajectory values (Niche_NTScore) in ``NT_score_df``.
+    cell_type_order :
+        Optional[List[str]], cell types to display, in this exact order. Omitted
+        cell types remain in composition denominators when
+        ``renormalize_shown=False``. Defaults to all valid cell types sorted by
+        ascending weighted mean NT score.
     renormalize_shown :
         bool, whether to normalize composition among shown cell types only. Defaults to False.
     palette :
@@ -621,11 +1118,10 @@ def plot_violin_cell_type_composition_along_NT_score(
     ``[ax_top, ax_violin, ax_scale, ax_bar]`` when scale bars are shown."""
 
     prepared_data = _prepare_cell_type_composition_plot_data(
-        data_df=data_df,
+        ct_composition_df=ct_composition_df,
+        NT_score_df=NT_score_df,
         value_col=value_col,
-        cell_types=cell_types,
-        order=order,
-        show_categories=show_categories,
+        cell_type_order=cell_type_order,
         default_order_by="mean_nt_score",
         plot_name="cell type composition violin plot",
     )
@@ -770,7 +1266,7 @@ def plot_violin_cell_type_composition_along_NT_score(
         ax_scale.set_ylim(*row_y_limits)
         sns.despine(ax=ax_scale, left=True, bottom=True)
 
-    count_values = data[shown_cell_types].sum(axis=0).to_numpy()
+    count_values = cell_types_counts_df.loc[shown_cell_types, "count"].to_numpy(dtype=float)
     ax_bar.barh(
         y_positions,
         count_values,
@@ -796,8 +1292,7 @@ def plot_violin_cell_type_composition_along_NT_score(
 
 def plot_violin_cell_type_composition_along_NT_score_from_anadata(
     ana_data: AnaData,
-    order: Optional[List[str]] = None,
-    show_categories: Optional[List[str]] = None,
+    cell_type_order: Optional[List[str]] = None,
     renormalize_shown: bool = False,
     palette: Optional[Union[List[str], Dict[str, str]]] = None,
     category_name: str = "Cell Type",
@@ -816,19 +1311,27 @@ def plot_violin_cell_type_composition_along_NT_score_from_anadata(
     figsize: Optional[Tuple[float, float]] = None,
     show_grid: bool = False,
     eps: float = 1e-12,
+    *,
+    order: Optional[List[str]] = None,  # deprecated alias
+    show_categories: Optional[List[str]] = None,  # deprecated alias
 ) -> Optional[Tuple[plt.Figure, List[plt.Axes]]]:
-    """Plot cell type composition along NT score as count-weighted composition violins.
+    """Prepare AnaData inputs and plot cell type composition along niche NT score.
+
+    Tables are validated, cleaned and aligned by observation ID before the
+    base violin function is called. Non-finite NT-score rows are excluded from
+    composition, density and count panels.
 
     Parameters
     ----------
     ana_data :
         AnaData, the data for analysis. All valid cell type composition columns are read from
-        ``raw_cell_type_composition`` and NT scores are read from ``Cell_NTScore``.
-    order :
-        Optional[List[str]], cell type order to show. Defaults to ascending
-        weighted mean NT score.
-    show_categories :
-        Optional[List[str]], subset of loaded cell types to show in the composition and count panels.
+        ``raw_cell_type_composition`` and NT scores are read from ``Niche_NTScore``.
+    cell_type_order :
+        Optional[List[str]], loaded cell types to display, in this exact order.
+        All valid cell types are loaded; omitted types remain in composition
+        denominators when ``renormalize_shown=False``. Defaults to all valid
+        types sorted by ascending weighted mean NT score. Takes priority over
+        ``order`` and ``show_categories``.
     renormalize_shown :
         bool, whether to normalize composition among shown cell types only. Defaults to False.
     palette :
@@ -840,6 +1343,8 @@ def plot_violin_cell_type_composition_along_NT_score_from_anadata(
     count_name :
         Optional[str], x-axis label for the count panel. If None, defaults to
         ``Number of spots`` for spot-level data and ``Number of cells`` otherwise.
+        Count values come from ``ct_coding.csv`` for spot-level data and from
+        ``meta_data_df["Cell_Type"].value_counts()`` for cell-level data.
     top_density_name :
         Optional[str], y-axis label for the aggregate density panel. If None,
         defaults to ``All spots`` for spot-level data and ``All cells`` otherwise.
@@ -876,6 +1381,15 @@ def plot_violin_cell_type_composition_along_NT_score_from_anadata(
         bool, whether to show vertical guide grids.
     eps :
         float, small denominator offset for stable composition calculation.
+    order :
+        Optional[List[str]], keyword-only deprecated alias for ``cell_type_order``.
+        Emits a DeprecationWarning when supplied. Takes priority over
+        ``show_categories`` and is ignored when ``cell_type_order`` is supplied.
+    show_categories :
+        Optional[List[str]], keyword-only deprecated alias for ``cell_type_order``.
+        Emits a DeprecationWarning when supplied. Used only when both
+        ``cell_type_order`` and ``order`` are None; its list determines both
+        selection and order.
 
     Returns
     -------
@@ -883,22 +1397,33 @@ def plot_violin_cell_type_composition_along_NT_score_from_anadata(
     ``[ax_top, ax_violin, ax_bar]`` by default, or
     ``[ax_top, ax_violin, ax_scale, ax_bar]`` when scale bars are shown."""
 
-    prepared_data = _prepare_cell_type_composition_nt_score_data(ana_data=ana_data)
+    cell_type_order = _resolve_cell_type_composition_order(
+        cell_type_order=cell_type_order, order=order, show_categories=show_categories,
+    )
+    prepared_data = _prepare_cell_type_composition_nt_score_data_from_anadata(ana_data=ana_data)
     if prepared_data is None:
         return None
-    data_df, cell_types = prepared_data
+    ct_composition_df, NT_score_df = prepared_data
+    cell_types = ct_composition_df.columns.tolist()
     default_top_density_name, default_count_name = _cell_type_composition_entity_labels(ana_data=ana_data)
     if count_name is None:
         count_name = default_count_name
     if top_density_name is None:
         top_density_name = default_top_density_name
+    cell_types_counts_df = _calculate_cell_type_count_bar_values_from_anadata(
+        ana_data=ana_data,
+        cell_types=cell_types,
+        valid_index=_finite_nt_score_index(data_df=NT_score_df, value_col="Niche_NTScore"),
+    )
+    if cell_types_counts_df is None:
+        return None
 
     return plot_violin_cell_type_composition_along_NT_score(
-        data_df=data_df,
+        ct_composition_df=ct_composition_df,
+        NT_score_df=NT_score_df,
+        cell_types_counts_df=cell_types_counts_df,
         value_col="Niche_NTScore",
-        cell_types=cell_types,
-        order=order,
-        show_categories=show_categories,
+        cell_type_order=cell_type_order,
         renormalize_shown=renormalize_shown,
         palette=palette,
         category_name=category_name,
@@ -922,11 +1447,10 @@ def plot_violin_cell_type_composition_along_NT_score_from_anadata(
 
 
 def plot_kde_cell_type_composition_along_NT_score(
-    data_df: pd.DataFrame,
+    ct_composition_df: pd.DataFrame,
+    NT_score_df: pd.DataFrame,
     value_col: str = "Niche_NTScore",
-    cell_types: Optional[List[str]] = None,
-    order: Optional[List[str]] = None,
-    show_categories: Optional[List[str]] = None,
+    cell_type_order: Optional[List[str]] = None,
     renormalize_shown: bool = False,
     palette: Optional[Union[List[str], Dict[str, str]]] = None,
     bw_method: Any = None,
@@ -936,26 +1460,30 @@ def plot_kde_cell_type_composition_along_NT_score(
     output_file_path: Optional[Union[str, Path]] = None,
     **kwargs,
 ) -> Optional[Tuple[plt.Figure, plt.Axes]]:
-    """Plot weighted cell type composition KDE along NT score.
+    """Plot composition KDE from prevalidated composition and score tables.
+
+    This function trusts its input tables. Perform data checks, cleaning and
+    index alignment before calling it, or use the AnaData wrapper.
 
     Parameters
     ----------
-    data_df :
-        pd.DataFrame, wide cell type composition data with an NT-score column.
+    ct_composition_df :
+        pd.DataFrame, finite, non-negative cell type composition data with no
+        NT-score or metadata columns. Rows are observations and columns are
+        cell types. Keep hidden types present for full composition denominators.
+    NT_score_df :
+        pd.DataFrame, finite numeric NT scores. Must have the same ordered
+        observation index as ``ct_composition_df``.
     value_col :
-        str, column storing spatial trajectory values (Niche_NTScore).
-    cell_types :
-        Optional[List[str]], cell type composition columns to use.
-    order :
-        Optional[List[str]], cell type order to show. Defaults to ascending
-        weighted mean NT score.
-    show_categories :
-        Optional[List[str]], subset of cell types to show individually. When set
-        and ``renormalize_shown=False``, remaining cell types are grouped as
-        ``others`` to preserve total composition.
+        str, NT-score column in ``NT_score_df``. Defaults to ``Niche_NTScore``.
+    cell_type_order :
+        Optional[List[str]], cell types to display individually, in this exact
+        order. With ``renormalize_shown=False``, omitted types are grouped as
+        ``others`` at the end of the stack and legend. Defaults to all valid
+        types sorted by ascending weighted mean NT score.
     renormalize_shown :
         bool, whether to normalize composition among shown cell types only.
-        Defaults to False. When ``show_categories`` is set, False adds
+        Defaults to False. When the resolved display list is a subset, False adds
         ``others`` for hidden cell types; True excludes hidden cell types and
         normalizes the selected groups.
     palette :
@@ -978,21 +1506,23 @@ def plot_kde_cell_type_composition_along_NT_score(
 
     Returns
     -------
-    None or Tuple[plt.Figure, plt.Axes]."""
+    None or Tuple[plt.Figure, plt.Axes]
+        Figure and KDE axis when not saved. Returns None when saved or when
+        there are no displayed cell types or the display limit is exceeded.
+    """
 
     prepared_data = _prepare_cell_type_composition_plot_data(
-        data_df=data_df,
+        ct_composition_df=ct_composition_df,
+        NT_score_df=NT_score_df,
         value_col=value_col,
-        cell_types=cell_types,
-        order=order,
-        show_categories=show_categories,
+        cell_type_order=cell_type_order,
         default_order_by="mean_nt_score",
         plot_name="cell type composition KDE plot",
     )
     if prepared_data is None:
         return None
     data, all_cell_types, shown_cell_types = prepared_data
-    has_hidden_cell_types = show_categories is not None and any(
+    has_hidden_cell_types = cell_type_order is not None and any(
         cell_type not in shown_cell_types for cell_type in all_cell_types
     )
     has_auto_others = has_hidden_cell_types and not renormalize_shown
@@ -1001,7 +1531,7 @@ def plot_kde_cell_type_composition_along_NT_score(
             data=data,
             all_cell_types=all_cell_types,
             shown_cell_types=shown_cell_types,
-            show_categories=show_categories,
+            cell_type_order=cell_type_order,
         )
 
     x_grid, _, composition_matrix = _calculate_cell_type_composition_density(
@@ -1033,7 +1563,9 @@ def plot_kde_cell_type_composition_along_NT_score(
         labels=shown_cell_types,
         **kwargs,
     )
-    ax.set_xlabel("Cell-level NT score")
+    ax.set_xlabel(
+        {"Niche_NTScore": "Niche-level NT score", "Cell_NTScore": "Cell-level NT score"}.get(value_col, value_col)
+    )
     ax.set_ylabel("Fraction of cells")
     ax.set_ylim(0, 1)
     ax.legend(loc="upper left", bbox_to_anchor=(1, 1), ncol=legend_ncol)
@@ -1052,33 +1584,39 @@ def plot_kde_cell_type_composition_along_NT_score(
 
 def plot_kde_cell_type_composition_along_NT_score_from_anadata(
     ana_data: AnaData,
-    order: Optional[List[str]] = None,
-    show_categories: Optional[List[str]] = None,
+    cell_type_order: Optional[List[str]] = None,
     renormalize_shown: bool = False,
     palette: Optional[Union[List[str], Dict[str, str]]] = None,
     bw_method: Any = None,
     grid_size: int = 400,
     figsize: Optional[Tuple[float, float]] = None,
     eps: float = 1e-12,
+    *,
+    order: Optional[List[str]] = None,  # deprecated alias
+    show_categories: Optional[List[str]] = None,  # deprecated alias
     **kwargs,
 ) -> Optional[Tuple[plt.Figure, plt.Axes]]:
-    """Plot weighted cell type composition KDE along NT score.
+    """Prepare AnaData inputs and plot cell type composition KDE along niche NT score.
+
+    Validate, clean and align composition and score tables by observation ID
+    before calling the base plot. Non-finite NT scores are removed and scores
+    are reversed when ``ana_data.options.reverse`` is true.
 
     Parameters
     ----------
     ana_data :
         AnaData, the data for analysis. All valid cell type composition columns are read from
-        ``raw_cell_type_composition`` and NT scores are read from ``Cell_NTScore``.
-    order :
-        Optional[List[str]], cell type order to show. Defaults to ascending
-        weighted mean NT score.
-    show_categories :
-        Optional[List[str]], subset of loaded cell types to show individually.
-        When set and ``renormalize_shown=False``, remaining cell types are
-        grouped as ``others`` to preserve total composition.
+        ``raw_cell_type_composition`` and NT scores are read from ``Niche_NTScore``.
+        Non-finite scores are excluded after alignment by observation ID.
+    cell_type_order :
+        Optional[List[str]], loaded cell types to display individually, in this
+        exact order. All valid types are loaded; with ``renormalize_shown=False``,
+        omitted types are grouped as ``others`` at the end of the stack and
+        legend. Defaults to all valid types sorted by ascending weighted mean
+        NT score. Takes priority over ``order`` and ``show_categories``.
     renormalize_shown :
         bool, whether to normalize composition among shown cell types only.
-        Defaults to False. When ``show_categories`` is set, False adds
+        Defaults to False. When the resolved display list is a subset, False adds
         ``others`` for hidden cell types; True excludes hidden cell types and
         normalizes the selected groups.
     palette :
@@ -1094,24 +1632,38 @@ def plot_kde_cell_type_composition_along_NT_score_from_anadata(
         to fit the legend.
     eps :
         float, small denominator offset for stable composition calculation.
+    order :
+        Optional[List[str]], keyword-only deprecated alias for ``cell_type_order``.
+        Emits a DeprecationWarning when supplied. Takes priority over
+        ``show_categories`` and is ignored when ``cell_type_order`` is supplied.
+    show_categories :
+        Optional[List[str]], keyword-only deprecated alias for ``cell_type_order``.
+        Emits a DeprecationWarning when supplied. Used only when both
+        ``cell_type_order`` and ``order`` are None; its list determines both
+        selection and order.
     kwargs :
         Optional, additional arguments passed to ``matplotlib.axes.Axes.stackplot``.
 
     Returns
     -------
-    None or Tuple[plt.Figure, plt.Axes]."""
+    None or Tuple[plt.Figure, plt.Axes]
+        Figure and KDE axis when ``ana_data.options.output`` is None. Returns
+        None when saved, input preparation fails or no plot can be produced.
+    """
 
-    prepared_data = _prepare_cell_type_composition_nt_score_data(ana_data=ana_data)
+    cell_type_order = _resolve_cell_type_composition_order(
+        cell_type_order=cell_type_order, order=order, show_categories=show_categories,
+    )
+    prepared_data = _prepare_cell_type_composition_nt_score_data_from_anadata(ana_data=ana_data)
     if prepared_data is None:
         return None
-    data_df, cell_types = prepared_data
+    ct_composition_df, NT_score_df = prepared_data
 
     return plot_kde_cell_type_composition_along_NT_score(
-        data_df=data_df,
+        ct_composition_df=ct_composition_df,
+        NT_score_df=NT_score_df,
         value_col="Niche_NTScore",
-        cell_types=cell_types,
-        order=order,
-        show_categories=show_categories,
+        cell_type_order=cell_type_order,
         renormalize_shown=renormalize_shown,
         palette=palette,
         bw_method=bw_method,
@@ -1124,11 +1676,10 @@ def plot_kde_cell_type_composition_along_NT_score_from_anadata(
 
 
 def plot_hist_cell_type_composition_along_NT_score(
-    data_df: pd.DataFrame,
+    ct_composition_df: pd.DataFrame,
+    NT_score_df: pd.DataFrame,
     value_col: str = "Niche_NTScore",
-    cell_types: Optional[List[str]] = None,
-    order: Optional[List[str]] = None,
-    show_categories: Optional[List[str]] = None,
+    cell_type_order: Optional[List[str]] = None,
     renormalize_shown: bool = False,
     palette: Optional[Union[List[str], Dict[str, str]]] = None,
     bins: Any = 20,
@@ -1137,26 +1688,30 @@ def plot_hist_cell_type_composition_along_NT_score(
     output_file_path: Optional[Union[str, Path]] = None,
     **kwargs,
 ) -> Optional[Tuple[plt.Figure, plt.Axes]]:
-    """Plot weighted cell type composition histogram along NT score.
+    """Plot a composition histogram from prevalidated composition and score tables.
+
+    This function trusts its input tables. Perform data checks, cleaning and
+    index alignment before calling it, or use the AnaData wrapper.
 
     Parameters
     ----------
-    data_df :
-        pd.DataFrame, wide cell type composition data with an NT-score column.
+    ct_composition_df :
+        pd.DataFrame, finite, non-negative cell type composition data with no
+        NT-score or metadata columns. Rows are observations and columns are
+        cell types. Keep hidden types present for full composition denominators.
+    NT_score_df :
+        pd.DataFrame, finite numeric NT scores. Must have the same ordered
+        observation index as ``ct_composition_df``.
     value_col :
-        str, column storing spatial trajectories for each niche (Niche_NTScore).
-    cell_types :
-        Optional[List[str]], cell type composition columns to use.
-    order :
-        Optional[List[str]], cell type order to show. Defaults to ascending
-        weighted mean NT score.
-    show_categories :
-        Optional[List[str]], subset of cell types to show individually. When set
-        and ``renormalize_shown=False``, remaining cell types are grouped as
-        ``others`` to preserve total composition.
+        str, NT-score column in ``NT_score_df``. Defaults to ``Niche_NTScore``.
+    cell_type_order :
+        Optional[List[str]], cell types to display individually, in this exact
+        order. With ``renormalize_shown=False``, omitted types are grouped as
+        ``others`` at the end of the stack and legend. Defaults to all valid
+        types sorted by ascending weighted mean NT score.
     renormalize_shown :
         bool, whether to normalize composition among shown cell types only.
-        Defaults to False. When ``show_categories`` is set, False adds
+        Defaults to False. When the resolved display list is a subset, False adds
         ``others`` for hidden cell types; True excludes hidden cell types and
         normalizes the selected groups.
     palette :
@@ -1177,21 +1732,24 @@ def plot_hist_cell_type_composition_along_NT_score(
 
     Returns
     -------
-    None or Tuple[plt.Figure, plt.Axes]."""
+    None or Tuple[plt.Figure, plt.Axes]
+        Figure and histogram axis when not saved. Returns None when saved,
+        there are no displayed cell types, the display limit is exceeded or
+        histogram bins cannot be constructed.
+    """
 
     prepared_data = _prepare_cell_type_composition_plot_data(
-        data_df=data_df,
+        ct_composition_df=ct_composition_df,
+        NT_score_df=NT_score_df,
         value_col=value_col,
-        cell_types=cell_types,
-        order=order,
-        show_categories=show_categories,
+        cell_type_order=cell_type_order,
         default_order_by="mean_nt_score",
         plot_name="cell type composition histogram",
     )
     if prepared_data is None:
         return None
     data, all_cell_types, shown_cell_types = prepared_data
-    has_hidden_cell_types = show_categories is not None and any(
+    has_hidden_cell_types = cell_type_order is not None and any(
         cell_type not in shown_cell_types for cell_type in all_cell_types
     )
     has_auto_others = has_hidden_cell_types and not renormalize_shown
@@ -1200,7 +1758,7 @@ def plot_hist_cell_type_composition_along_NT_score(
             data=data,
             all_cell_types=all_cell_types,
             shown_cell_types=shown_cell_types,
-            show_categories=show_categories,
+            cell_type_order=cell_type_order,
         )
 
     values = data[value_col].to_numpy(dtype=float)
@@ -1257,7 +1815,9 @@ def plot_hist_cell_type_composition_along_NT_score(
             **kwargs,
         )
         bottom += hist_matrix[i]
-    ax.set_xlabel("Cell-level NT score")
+    ax.set_xlabel(
+        {"Niche_NTScore": "Niche-level NT score", "Cell_NTScore": "Cell-level NT score"}.get(value_col, value_col)
+    )
     ax.set_ylabel("Fraction of cells")
     ax.set_ylim(0, 1)
     ax.legend(loc="upper left", bbox_to_anchor=(1, 1), ncol=legend_ncol)
@@ -1276,32 +1836,38 @@ def plot_hist_cell_type_composition_along_NT_score(
 
 def plot_hist_cell_type_composition_along_NT_score_from_anadata(
     ana_data: AnaData,
-    order: Optional[List[str]] = None,
-    show_categories: Optional[List[str]] = None,
+    cell_type_order: Optional[List[str]] = None,
     renormalize_shown: bool = False,
     palette: Optional[Union[List[str], Dict[str, str]]] = None,
     bins: Any = 20,
     figsize: Optional[Tuple[float, float]] = None,
     eps: float = 1e-12,
+    *,
+    order: Optional[List[str]] = None,  # deprecated alias
+    show_categories: Optional[List[str]] = None,  # deprecated alias
     **kwargs,
 ) -> Optional[Tuple[plt.Figure, plt.Axes]]:
-    """Plot weighted cell type composition histogram along NT score.
+    """Prepare AnaData inputs and plot a composition histogram along niche NT score.
+
+    Validate, clean and align composition and score tables by observation ID
+    before calling the base plot. Non-finite NT scores are removed and scores
+    are reversed when ``ana_data.options.reverse`` is true.
 
     Parameters
     ----------
     ana_data :
         AnaData, the data for analysis. All valid cell type composition columns are read from
-        ``raw_cell_type_composition`` and NT scores are read from ``Cell_NTScore``.
-    order :
-        Optional[List[str]], cell type order to show. Defaults to ascending
-        weighted mean NT score.
-    show_categories :
-        Optional[List[str]], subset of loaded cell types to show individually.
-        When set and ``renormalize_shown=False``, remaining cell types are
-        grouped as ``others`` to preserve total composition.
+        ``raw_cell_type_composition`` and NT scores are read from ``Niche_NTScore``.
+        Non-finite scores are excluded after alignment by observation ID.
+    cell_type_order :
+        Optional[List[str]], loaded cell types to display individually, in this
+        exact order. All valid types are loaded; with ``renormalize_shown=False``,
+        omitted types are grouped as ``others`` at the end of the stack and
+        legend. Defaults to all valid types sorted by ascending weighted mean
+        NT score. Takes priority over ``order`` and ``show_categories``.
     renormalize_shown :
         bool, whether to normalize composition among shown cell types only.
-        Defaults to False. When ``show_categories`` is set, False adds
+        Defaults to False. When the resolved display list is a subset, False adds
         ``others`` for hidden cell types; True excludes hidden cell types and
         normalizes the selected groups.
     palette :
@@ -1315,24 +1881,39 @@ def plot_hist_cell_type_composition_along_NT_score_from_anadata(
         to fit the legend.
     eps :
         float, small denominator offset for stable composition calculation.
+    order :
+        Optional[List[str]], keyword-only deprecated alias for ``cell_type_order``.
+        Emits a DeprecationWarning when supplied. Takes priority over
+        ``show_categories`` and is ignored when ``cell_type_order`` is supplied.
+    show_categories :
+        Optional[List[str]], keyword-only deprecated alias for ``cell_type_order``.
+        Emits a DeprecationWarning when supplied. Used only when both
+        ``cell_type_order`` and ``order`` are None; its list determines both
+        selection and order.
     kwargs :
         Optional, additional arguments passed to ``matplotlib.axes.Axes.bar``.
 
     Returns
     -------
-    None or Tuple[plt.Figure, plt.Axes]."""
+    None or Tuple[plt.Figure, plt.Axes]
+        Figure and histogram axis when ``ana_data.options.output`` is None.
+        Returns None when saved, input preparation fails or no plot can be
+        produced.
+    """
 
-    prepared_data = _prepare_cell_type_composition_nt_score_data(ana_data=ana_data)
+    cell_type_order = _resolve_cell_type_composition_order(
+        cell_type_order=cell_type_order, order=order, show_categories=show_categories,
+    )
+    prepared_data = _prepare_cell_type_composition_nt_score_data_from_anadata(ana_data=ana_data)
     if prepared_data is None:
         return None
-    data_df, cell_types = prepared_data
+    ct_composition_df, NT_score_df = prepared_data
 
     return plot_hist_cell_type_composition_along_NT_score(
-        data_df=data_df,
+        ct_composition_df=ct_composition_df,
+        NT_score_df=NT_score_df,
         value_col="Niche_NTScore",
-        cell_types=cell_types,
-        order=order,
-        show_categories=show_categories,
+        cell_type_order=cell_type_order,
         renormalize_shown=renormalize_shown,
         palette=palette,
         bins=bins,
@@ -1355,27 +1936,34 @@ def plot_cell_type_along_NT_score(ana_data: AnaData) -> None:
     -------
     None."""
 
-    prepared_data = _prepare_cell_type_composition_nt_score_data(ana_data=ana_data)
+    prepared_data = _prepare_cell_type_composition_nt_score_data_from_anadata(ana_data=ana_data)
     if prepared_data is None:
         return None
-    data_df, cell_types = prepared_data
+    ct_composition_df, NT_score_df = prepared_data
+    cell_types = ct_composition_df.columns.tolist()
     top_density_name, count_name = _cell_type_composition_entity_labels(ana_data=ana_data)
-
-    plot_violin_cell_type_composition_along_NT_score(
-        data_df=data_df,
+    cell_types_counts_df = _calculate_cell_type_count_bar_values_from_anadata(
+        ana_data=ana_data,
         cell_types=cell_types,
-        count_name=count_name,
-        top_density_name=top_density_name,
-        output_file_path=ana_data.options.output,
+        valid_index=NT_score_df.index,
     )
+    if cell_types_counts_df is not None:
+        plot_violin_cell_type_composition_along_NT_score(
+            ct_composition_df=ct_composition_df,
+            NT_score_df=NT_score_df,
+            cell_types_counts_df=cell_types_counts_df,
+            count_name=count_name,
+            top_density_name=top_density_name,
+            output_file_path=ana_data.options.output,
+        )
     plot_kde_cell_type_composition_along_NT_score(
-        data_df=data_df,
-        cell_types=cell_types,
+        ct_composition_df=ct_composition_df,
+        NT_score_df=NT_score_df,
         output_file_path=ana_data.options.output,
     )
     plot_hist_cell_type_composition_along_NT_score(
-        data_df=data_df,
-        cell_types=cell_types,
+        ct_composition_df=ct_composition_df,
+        NT_score_df=NT_score_df,
         output_file_path=ana_data.options.output,
     )
 
@@ -1588,7 +2176,18 @@ def _cal_cell_type_dis_in_niche_clusters(
 
     Returns
     -------
-    None or pd.DataFrame, the cell type distribution (niche clusters x cell types)."""
+    None or pd.DataFrame
+        Cell type distribution matrix with niche clusters as rows and cell types
+        as columns. Returns None when niche-cluster assignments, cell-type codes
+        or selected cells are unavailable.
+
+    Process logic
+    -------------
+    Metadata is joined with cell-level niche-cluster assignments and optionally
+    subset by ``cell_ids``. Cell labels are converted to a one-hot matrix using
+    ``ana_data.cell_type_codes`` as the column order. Matrix multiplication of
+    cluster assignment weights by the one-hot labels gives cell-type abundance
+    per niche cluster."""
 
     if ana_data.cell_level_niche_cluster_assign is None:
         warning("No niche cluster assign data found.")
@@ -1645,7 +2244,16 @@ def _cal_cell_type_enrichment(
     Returns
     -------
     None or Tuple[pd.DataFrame, pd.Series]. The log2 fold change against the background
-    (niche clusters x cell types) and the fraction of the data assigned to each niche cluster."""
+    (niche clusters x cell types) and the fraction of the data assigned to each niche cluster.
+
+    Process logic
+    -------------
+    Input distributions are coerced to non-negative numeric values. Empty niche
+    clusters are dropped. The background composition is computed from
+    ``background_dis_df`` when supplied, otherwise from the same distribution
+    table. Niche-cluster compositions are divided by background composition and
+    log2-transformed; cell types or clusters are then filtered and ordered for
+    plotting."""
 
     data_df = cell_type_dis_df.apply(pd.to_numeric, errors="coerce").fillna(0).clip(lower=0)
     background_df = data_df if background_dis_df is None else \
@@ -1685,7 +2293,24 @@ def _cal_cell_type_enrichment(
 
 
 def _format_cell_type_enrichment_log2fc(log2_fold_change: float) -> str:
-    """Format a log2 fold change for the in-cell annotations."""
+    """Format a log2 fold change for heatmap cell annotations.
+
+    Parameters
+    ----------
+    log2_fold_change :
+        float, enrichment value for one niche-cluster/cell-type pair.
+
+    Returns
+    -------
+    str
+        One-decimal string for finite values, or ``"-inf"`` for non-finite
+        values.
+
+    Process logic
+    -------------
+    Non-finite values occur when a cell type has zero composition in a niche
+    cluster after background normalization. These are displayed explicitly as
+    ``-inf`` instead of being rounded."""
 
     if not np.isfinite(log2_fold_change):
         return "-inf"
@@ -1698,7 +2323,30 @@ def _format_niche_cluster_enrichment_labels(
     niche_cluster_names: Optional[Dict[str, str]] = None,
     show_cluster_size: bool = True,
 ) -> List[str]:
-    """Build row labels combining the short niche cluster name, an optional alias and its size."""
+    """Build displayed row labels for niche-cluster enrichment heatmaps.
+
+    Parameters
+    ----------
+    niche_clusters :
+        List[str], niche-cluster identifiers in display order.
+    cluster_fraction :
+        pd.Series, fraction of total abundance assigned to each niche cluster.
+    niche_cluster_names :
+        Optional[Dict[str, str]], optional user-facing aliases keyed by cluster
+        identifier.
+    show_cluster_size :
+        bool, whether to append cluster fractions to labels.
+
+    Returns
+    -------
+    List[str]
+        Formatted labels aligned to ``niche_clusters``.
+
+    Process logic
+    -------------
+    Numeric suffixes are shortened to ``NC{suffix}``. Optional aliases are
+    appended after the short label. When requested, cluster fractions are shown
+    as percentages in parentheses."""
 
     labels = []
     for niche_cluster in niche_clusters:
@@ -1755,7 +2403,16 @@ def _cell_type_enrichment_layout(
     -------
     Dict[str, Any] with the figure size (``figsize``), the heatmap and colorbar axes rectangles
     (``heatmap_rect`` and ``cbar_rect``, as ``[left, bottom, width, height]`` in figure
-    coordinates) and the title and subtitle paddings in points (``title_pad`` and ``subtitle_pad``)."""
+    coordinates) and the title and subtitle paddings in points (``title_pad`` and ``subtitle_pad``).
+
+    Process logic
+    -------------
+    Text extents are estimated in inches from the active matplotlib font sizes.
+    The left margin reserves the widest row label, the bottom margin reserves
+    rotated column labels and the header reserves title, subtitle and colorbar
+    rows. When ``figsize`` is not provided, the figure grows from the requested
+    cell size; when ``figsize`` is provided, cell size is reduced to fit inside
+    the available rectangle."""
 
     n_rows, n_cols = len(row_labels), len(col_labels)
     subtitle_height, title_height = text_height(subtitle_fontsize), text_height(title_fontsize)

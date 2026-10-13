@@ -6,14 +6,24 @@ Added:
 
 - `plot_cell_type_enrichment_in_niche_clusters` to show the log2 cell type enrichment of each niche cluster against a background composition, and its `_from_anadata` and `_by_sample_from_anadata` variants
 - `resolve_fontsize`, `text_width`, `text_height` and `select_and_order` helpers in `analysis.utils`, and `cal_nc_order_from_anadata` in `analysis.niche_cluster`
+- `AnaData.cell_type_coding_df` to load and cache cell-type coding with observation IDs and cell-type names
+- Regression tests for cell- and spot-level composition plots, input preparation, ordering, artist keyword arguments and saved outputs
 
 Changed:
 
 - Reuse the helpers above across the analysis plotting functions instead of repeating the cell type distribution and niche cluster ordering code in each of them
+- Refactor the base composition violin, KDE and histogram functions to accept separate, prevalidated `ct_composition_df` and `NT_score_df` tables. The violin also takes a `cell_types_counts_df` table with a `count` column. Data validation, cleaning and alignment now belong to the AnaData wrappers and shared preparation helpers
+- Use `cell_type_order` as the single display-subset and ordering control. Keep `order` and `show_categories` as keyword-only deprecated aliases in the AnaData wrappers, with priority `cell_type_order` > `order` > `show_categories`; remove these aliases and `cell_types` from the base composition plot signatures
+- Use `Niche_NTScore` for AnaData composition plots and match KDE/histogram x-axis labels to the selected score column
+- Expand private cell-type analysis helper docstrings with parameter, return-value and processing details
 
 Fixed:
 
 - handle None output path in `plot_niche_cluster_connectivity_bysample_from_anadata`
+- Align composition and NT-score tables by observation ID and exclude missing, non-numeric and infinite NT scores before plotting or calculating count bars
+- Calculate violin count bars from metadata cell-type counts for cell-level data and coding-table sums for spot-level data, using only observations with valid NT scores
+- Preserve hidden cell types in composition denominators; KDE and histogram plots group them as gray `others` unless `renormalize_shown=True`
+- Skip unusable composition inputs with warnings and keep the analysis pipeline working when violin count data are unavailable
 
 ## [2.1.2] - 2026-July-27
 
