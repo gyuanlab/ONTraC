@@ -5,11 +5,13 @@ from .utils import (resolve_fontsize, saptial_figsize, select_and_order, text_he
 from .niche_cluster import cal_nc_order_from_anadata
 from .data import AnaData
 from ..log import info, warning
+from ..niche_net._niche_net import calc_cell_type_composition
 import seaborn as sns
 import matplotlib.pyplot as plt
 from copy import deepcopy
 from matplotlib.gridspec import GridSpec
 from pathlib import Path
+from scipy.sparse import issparse, load_npz
 from scipy.stats import gaussian_kde
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -471,6 +473,9 @@ def _prepare_cell_type_composition_plot_data(
 
 def _prepare_cell_type_composition_nt_score_data_from_anadata(
     ana_data: AnaData,
+    *,
+    NTScore_df: Optional[pd.DataFrame] = None,
+    value_col: str = "Niche_NTScore",
 ) -> Optional[Tuple[pd.DataFrame, pd.DataFrame]]:
     """Load, validate and clean AnaData composition and niche-level NT scores.
 
@@ -479,11 +484,17 @@ def _prepare_cell_type_composition_nt_score_data_from_anadata(
     ana_data :
         AnaData, analysis container providing ``raw_cell_type_composition``,
         ``cell_type_codes`` and ``NT_score``.
+    NTScore_df :
+        Optional[pd.DataFrame], external scores to pair with stored composition.
+        If None, load ``ana_data.NT_score``. Supplied scores are aligned by ID
+        and do not trigger loading of stored scores.
+    value_col :
+        str, score column to retain. Defaults to ``Niche_NTScore``.
 
     Returns
     -------
     None or Tuple[pd.DataFrame, pd.DataFrame]
-        A composition-only table and a ``Niche_NTScore`` table with identical
+        A composition-only table and a ``value_col`` table with identical
         ordered observation indices. Returns None when sources are missing,
         cell-type schemas disagree, or no usable data remain.
 
@@ -496,11 +507,13 @@ def _prepare_cell_type_composition_nt_score_data_from_anadata(
     rejected. Reverse cleaned scores with ``1 - score`` when requested.
     """
 
-    if ana_data.NT_score is None:
+    if NTScore_df is None:
+        NTScore_df = ana_data.NT_score
+    if NTScore_df is None:
         warning("No NT score data found. Skip cell type composition along NT score visualization.")
         return None
-    if "Niche_NTScore" not in ana_data.NT_score.columns:
-        warning("No `Niche_NTScore` column found. Skip cell type composition along NT score visualization.")
+    if value_col not in NTScore_df.columns:
+        warning(f"No `{value_col}` column found. Skip cell type composition along NT score visualization.")
         return None
 
     try:
@@ -533,7 +546,8 @@ def _prepare_cell_type_composition_nt_score_data_from_anadata(
 
     cleaned = _clean_cell_type_composition_nt_score_data(
         ct_composition_df=raw_cell_type_composition[cell_types.tolist()],
-        NT_score_df=ana_data.NT_score,
+        NT_score_df=NTScore_df,
+        value_col=value_col,
         plot_name="cell type composition along NT score visualization",
     )
     if cleaned is None:
@@ -2188,6 +2202,623 @@ def plot_hist_cell_type_composition_along_NT_score_from_anadata(
         eps=eps,
         output_file_path=ana_data.options.output,
         **kwargs,
+    )
+
+
+def _prepare_scratch_cell_type_annotation_data(
+    cell_type_annotation_df: pd.DataFrame,
+    observation_index: pd.Index,
+    annotation_col: Optional[str],
+    value_col: str,
+) -> pd.DataFrame:
+    """Validate custom annotations and encode all saved NN observations.
+
+    Parameters
+    ----------
+    cell_type_annotation_df :
+        pd.DataFrame, custom annotations indexed by observation ID. Indices and
+        columns must be unique and IDs must be non-missing. Extra IDs are
+        ignored silently, including their annotation values.
+    observation_index :
+        pd.Index, validated metadata IDs in the desired output order.
+    annotation_col :
+        Optional[str], categorical label column to one-hot encode. If None,
+        every column is a cell type containing numeric counts or fractions.
+    value_col :
+        str, score column name that cannot also be a cell-type name.
+
+    Returns
+    -------
+    pd.DataFrame
+        Finite non-negative coding indexed exactly like ``observation_index``.
+        Categorical rows sum to one; wide numeric rows retain their original
+        counts or fractions for the violin count panel.
+
+    Raises
+    ------
+    ValueError
+        For ambiguous IDs/columns, missing observations or labels, invalid cell
+        type names, or non-numeric, negative, non-finite or empty coding rows.
+
+    Process logic
+    -------------
+    Align annotations by ID, requiring coverage of all NN observations so
+    missing labels cannot silently change niche denominators. One-hot encode
+    observed categorical labels, excluding unused categories, or validate wide
+    numeric coding. Reject reserved ``others`` and score-column names. Return
+    new tables without mutating caller input. Normalization for niche
+    composition happens separately; raw coding is kept for anchor counts.
+    """
+
+    if not isinstance(cell_type_annotation_df, pd.DataFrame):
+        raise ValueError("`cell_type_annotation_df` must be a DataFrame.")
+    if (
+        not cell_type_annotation_df.index.is_unique
+        or cell_type_annotation_df.index.hasnans
+        or not cell_type_annotation_df.columns.is_unique
+    ):
+        raise ValueError("Annotation IDs and column names must be unique and IDs must be non-missing.")
+    missing_ids = observation_index[~observation_index.isin(cell_type_annotation_df.index)]
+    if len(missing_ids):
+        raise ValueError(f"Missing cell type annotations for NN observations: {missing_ids.tolist()}.")
+    annotations = cell_type_annotation_df.reindex(observation_index)
+
+    if annotation_col is not None:
+        if annotation_col not in annotations.columns:
+            raise ValueError(f"No `{annotation_col}` column found in cell type annotations.")
+        labels = annotations[annotation_col]
+        if labels.isna().any():
+            raise ValueError("Cell type labels must be present for every NN observation.")
+        try:
+            cell_types = pd.unique(labels).tolist()
+        except TypeError as error:
+            raise ValueError("Cell type names must be non-empty strings.") from error
+        if any(not isinstance(name, str) or not name.strip() for name in cell_types):
+            raise ValueError("Cell type names must be non-empty strings.")
+        cell_types.sort()
+        coding = pd.get_dummies(pd.Categorical(labels, categories=cell_types), dtype=float)
+        coding.index = observation_index
+        coding.columns = pd.Index(cell_types)
+    else:
+        cell_types = annotations.columns.tolist()
+        if not cell_types or any(not isinstance(name, str) or not name.strip() for name in cell_types):
+            raise ValueError("Wide annotations must have non-empty string cell-type column names.")
+        coding = annotations.apply(pd.to_numeric, errors="coerce")
+        if any(pd.api.types.is_complex_dtype(dtype) for dtype in coding.dtypes):
+            raise ValueError("Wide annotation values must be numeric, finite and non-negative real numbers.")
+        values = coding.to_numpy(dtype=float, na_value=np.nan)
+        if not np.isfinite(values).all() or (values < 0).any():
+            raise ValueError("Wide annotation values must be numeric, finite and non-negative.")
+        coding = pd.DataFrame(values, index=observation_index, columns=cell_types)
+        row_totals = coding.sum(axis=1).to_numpy(dtype=float)
+        if not np.isfinite(row_totals).all() or (row_totals <= 0).any():
+            raise ValueError("Every NN observation must have positive finite total annotation weight.")
+
+    if value_col in cell_types or "others" in cell_types:
+        raise ValueError(f"Cell type names cannot use reserved names `{value_col}` or `others`.")
+    return coding
+
+
+def _prepare_cell_type_composition_nt_score_data_from_scratch(
+    ana_data: AnaData,
+    NTScore_df: Optional[pd.DataFrame] = None,
+    cell_type_annotation_df: Optional[pd.DataFrame] = None,
+    value_col: str = "Niche_NTScore",
+    annotation_col: Optional[str] = "Cell_Type",
+) -> Optional[Tuple[pd.DataFrame, pd.DataFrame, Optional[pd.DataFrame]]]:
+    """Prepare custom or stored composition, then retain finite-score centers.
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData, providing metadata, resolved NN sample paths and ``reverse``.
+        Only NN files are required when scores and annotations are supplied.
+        Omitted inputs use the corresponding AnaData lazy-loaded data.
+        For custom annotations, metadata must retain the original NN order
+        within each sample; weight matrices contain no observation IDs.
+    NTScore_df :
+        Optional[pd.DataFrame], external scores indexed by observation ID.
+        If None, use ``ana_data.NT_score``. Supplied IDs may be in
+        a different order or cover only part of metadata. Extra IDs are ignored
+        silently; missing/non-finite/non-numeric scores exclude plotted centers.
+    cell_type_annotation_df :
+        Optional[pd.DataFrame], categorical labels or wide numeric coding.
+        If None, warn and use stored composition through the AnaData preparation
+        helper. Supplied annotations must cover all saved NN observations,
+        including those without scores; extra IDs are ignored silently.
+    value_col :
+        str, score column in ``NTScore_df``, preserved in the returned table.
+    annotation_col :
+        Optional[str], label column; None selects wide numeric coding. Ignored
+        when ``cell_type_annotation_df`` is None.
+
+    Returns
+    -------
+    None or Tuple[pd.DataFrame, pd.DataFrame, Optional[pd.DataFrame]]
+        Composition and score tables with identical ordered finite-score IDs,
+        plus a ``count`` table indexed by custom cell type. Custom counts use
+        original coding only at retained anchors, not niche-composition sums.
+        For stored composition, the count table is None; the violin wrapper
+        loads resolution-specific counts, while KDE/histogram need no counts.
+        Returns None with a warning for unavailable fallback inputs or when no
+        finite-score centers remain.
+
+    Raises
+    ------
+    ValueError
+        For ambiguous IDs, incomplete annotations, inconsistent NN manifests,
+        matrix dimensions or invalid weights.
+    OSError
+        If a referenced NN weight file cannot be read.
+
+    Process logic
+    -------------
+    Resolve missing inputs independently. With no annotations, warn and
+    delegate stored-composition preparation, including score alignment and
+    reversal, without reading niche weights. Otherwise validate schemas and
+    full annotation coverage. Filter metadata by sample, preserving its row
+    order, and use those IDs for both axes of the saved sparse weight matrix.
+    Coordinate files are not required or read for custom recomputation. The
+    original within-sample NN metadata order is a caller requirement: a
+    same-size reordered metadata table cannot be detected from the matrix.
+    Divide annotation coding by row totals, then apply row-normalized NN
+    weights, including self weights. Reassemble composition in metadata order. Only afterward
+    align and filter scores, retaining unscored observations as neighbors.
+    Reverse valid scores when requested, and sum raw custom coding at plotted
+    centers for the count panel. Caller DataFrames are never changed. AnaData
+    fallback properties may populate their normal lazy-loading caches.
+    """
+
+    if NTScore_df is not None and not isinstance(NTScore_df, pd.DataFrame):
+        raise ValueError("`NTScore_df` must be a DataFrame or None.")
+    if cell_type_annotation_df is None:
+        warning("`cell_type_annotation_df` is None. Using cell type composition from AnaData.")
+        prepared = _prepare_cell_type_composition_nt_score_data_from_anadata(
+            ana_data, NTScore_df=NTScore_df, value_col=value_col,
+        )
+        if prepared is None:
+            return None
+        composition, scores = prepared
+        if value_col in composition.columns:
+            raise ValueError(f"Cell type names cannot use the score column name `{value_col}`.")
+        return composition, scores, None
+
+    if NTScore_df is None:
+        NTScore_df = ana_data.NT_score
+        if NTScore_df is None:
+            warning("No NT score data found. Skip cell type composition from scratch.")
+            return None
+        if value_col not in NTScore_df.columns:
+            warning(f"No `{value_col}` column found. Skip cell type composition from scratch.")
+            return None
+
+    metadata = ana_data.meta_data_df
+    if (
+        not metadata.index.is_unique
+        or metadata.index.hasnans
+        or not metadata.columns.is_unique
+        or "Sample" not in metadata.columns
+        or metadata["Sample"].isna().any()
+        or metadata.empty
+    ):
+        raise ValueError("NN metadata must have unique, non-missing IDs and a non-missing `Sample` column.")
+    if not isinstance(NTScore_df, pd.DataFrame) or value_col not in NTScore_df.columns:
+        raise ValueError(f"`NTScore_df` must be a DataFrame containing `{value_col}`.")
+    if not NTScore_df.index.is_unique or NTScore_df.index.hasnans or not NTScore_df.columns.is_unique:
+        raise ValueError("NT-score IDs and column names must be unique and IDs must be non-missing.")
+
+    coding = _prepare_scratch_cell_type_annotation_data(
+        cell_type_annotation_df, metadata.index, annotation_col, value_col,
+    )
+    normalized_coding = coding.div(coding.sum(axis=1), axis=0)
+    samples = ana_data.rel_params.get("Data")
+    if not isinstance(samples, list) or not samples:
+        raise ValueError("NN samples manifest must contain a non-empty `Data` list.")
+    sample_names = []
+    for sample in samples:
+        if not isinstance(sample, dict) or not all(key in sample for key in ("Name", "NicheWeightMatrix")):
+            raise ValueError("Each NN sample requires `Name` and `NicheWeightMatrix`.")
+        if not isinstance(sample["NicheWeightMatrix"], (str, Path)):
+            raise ValueError("NN niche-weight paths must be strings or Path objects.")
+        sample_names.append(str(sample["Name"]))
+    metadata_samples = metadata["Sample"].astype(str)
+    if len(set(sample_names)) != len(sample_names) or set(sample_names) != set(metadata_samples):
+        raise ValueError("NN manifest sample names must uniquely match metadata samples.")
+
+    compositions = []
+    for sample, sample_name in zip(samples, sample_names):
+        ids = metadata.index[metadata_samples == sample_name]
+        weights = load_npz(sample["NicheWeightMatrix"]).tocsr()
+        if weights.shape != (len(ids), len(ids)):
+            raise ValueError(f"Niche-weight matrix for NN sample `{sample_name}` must have shape {(len(ids), len(ids))}.")
+        if np.iscomplexobj(weights.data) or not np.isfinite(weights.data).all() or (weights.data < 0).any():
+            raise ValueError(f"Niche weights for NN sample `{sample_name}` must be finite and non-negative.")
+        row_totals = np.asarray(weights.sum(axis=1)).ravel()
+        if not np.isfinite(row_totals).all() or (row_totals <= 0).any():
+            raise ValueError(f"Every niche-weight row for NN sample `{sample_name}` must have a positive finite total.")
+        composition = calc_cell_type_composition(weights, normalized_coding.loc[ids].to_numpy(dtype=float))
+        if issparse(composition):
+            composition = composition.toarray()
+        composition = np.asarray(composition)
+        if (
+            not np.isfinite(composition).all()
+            or (composition < 0).any()
+            or not np.allclose(composition.sum(axis=1), 1)
+        ):
+            raise ValueError(f"Computed composition for NN sample `{sample_name}` must be finite and sum to one per row.")
+        compositions.append(pd.DataFrame(composition, index=ids, columns=coding.columns))
+
+    composition_df = pd.concat(compositions).reindex(metadata.index)
+    prepared = _clean_cell_type_composition_nt_score_data(
+        composition_df, NTScore_df, value_col=value_col,
+        plot_name="cell type composition from scratch",
+    )
+    if prepared is None:
+        return None
+    composition_df, scores = prepared
+    if getattr(ana_data.options, "reverse", False):
+        scores = 1 - scores
+    counts = coding.loc[scores.index].sum(axis=0).to_frame(name="count")
+    if not np.isfinite(counts["count"]).all():
+        raise ValueError("Custom annotation count totals must be finite.")
+    return composition_df, scores, counts
+
+
+def plot_violin_cell_type_composition_along_NT_score_from_scratch(
+    ana_data: AnaData,
+    NTScore_df: Optional[pd.DataFrame] = None,
+    cell_type_annotation_df: Optional[pd.DataFrame] = None,
+    cell_type_order: Optional[List[str]] = None,
+    value_col: str = "Niche_NTScore",
+    annotation_col: Optional[str] = "Cell_Type",
+    *,
+    renormalize_shown: bool = False,
+    palette: Optional[Union[List[str], Dict[str, str]]] = None,
+    category_name: str = "Cell Type",
+    value_name: str = "Niche-level NT score",
+    count_name: Optional[str] = None,
+    top_density_name: Optional[str] = None,
+    bw_method: Any = None,
+    grid_size: int = 400,
+    max_violin_width: float = 0.35,
+    violin_width_scale: Optional[Union[float, Dict[str, float]]] = None,
+    show_violin_scale_bar: Optional[bool] = None,
+    show_fill: bool = False,
+    fill_alpha: float = 0.15,
+    linewidth: float = 1.2,
+    top_color: str = "0.3",
+    figsize: Optional[Tuple[float, float]] = None,
+    show_grid: bool = False,
+    eps: float = 1e-12,
+) -> Optional[Tuple[plt.Figure, List[plt.Axes]]]:
+    """Plot custom composition violins using NN outputs and external DataFrames.
+
+    All parameters after ``annotation_col`` are keyword-only. Supplied scores
+    and annotations require only NN outputs. Omitted inputs independently use
+    the corresponding AnaData data; omitted annotations emit a warning.
+    Custom recomputation requires original within-sample NN metadata order,
+    but does not require coordinate files.
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData initialized with NN outputs. Supplies metadata, sample paths,
+        reversal and output settings, plus stored data for omitted inputs.
+    NTScore_df :
+        Optional[pd.DataFrame], scores indexed by observation ID. Defaults to
+        None, which uses ``ana_data.NT_score``. Extra IDs are ignored
+        silently. Missing, non-numeric, NaN and infinite scores exclude plotted
+        centers only; annotated observations remain available as neighbors.
+    cell_type_annotation_df :
+        Optional[pd.DataFrame], custom annotations indexed by observation ID.
+        Defaults to None: warn and use ``ana_data.raw_cell_type_composition``
+        with stored cell-type codes and resolution-specific anchor counts,
+        just like the AnaData wrapper. Supplied annotations must cover all NN
+        observations; extra IDs are ignored silently. Indices and columns must
+        be unique and IDs must be non-missing.
+    cell_type_order :
+        Optional[List[str]], custom cell types to display in the given order.
+        Defaults to ascending composition-weighted mean NT score. Omitted types
+        remain in denominators unless ``renormalize_shown=True``.
+    value_col :
+        str, column in supplied or stored scores. Defaults to ``Niche_NTScore``.
+    annotation_col :
+        Optional[str], categorical label column. Defaults to ``Cell_Type``.
+        If None, every annotation column contains non-negative finite counts
+        or fractions for one cell type. Rows are normalized for niche
+        composition; raw values are summed at retained anchors for count bars.
+        Categorical counts are the number of retained anchors with each label.
+        Ignored when ``cell_type_annotation_df`` is None.
+    renormalize_shown :
+        bool, normalize only displayed cell types. Defaults to False.
+    palette :
+        Optional[List[str] or Dict[str, str]], custom cell-type colors.
+    category_name :
+        str, category-axis label. Defaults to ``Cell Type``.
+    value_name :
+        str, score-axis label. Defaults to ``Niche-level NT score``.
+    count_name :
+        Optional[str], count-panel label. If None, infer ``Number of cells`` or
+        ``Number of spots`` from metadata. Wide coding counts retain the units
+        of the supplied counts or fractions.
+    top_density_name :
+        Optional[str], aggregate-density label. If None, infer ``All cells`` or
+        ``All spots`` from metadata.
+    bw_method :
+        Any, bandwidth method passed to ``scipy.stats.gaussian_kde``.
+    grid_size :
+        int, KDE evaluation-grid size. Defaults to 400.
+    max_violin_width :
+        float, base half-width for a width scale of one. Defaults to 0.35.
+    violin_width_scale :
+        Optional[float or Dict[str, float]], finite multipliers >= 1 for custom
+        cell types. Half-width is composition times ``max_violin_width`` times
+        this scale. Missing keys default to one; row spacing stays fixed.
+        Large scales can overlap or clip unless ``max_violin_width`` is reduced.
+    show_violin_scale_bar :
+        Optional[bool], display the scale axis between violin and count axes.
+        If None, show it when any displayed scale differs from one. Labels are
+        ``100 / violin_width_scale`` percent.
+    show_fill :
+        bool, fill violin outlines. Defaults to False.
+    fill_alpha :
+        float, fill transparency. Defaults to 0.15.
+    linewidth :
+        float, violin line width. Defaults to 1.2.
+    top_color :
+        str, aggregate-density color. Defaults to ``"0.3"``.
+    figsize :
+        Optional[Tuple[float, float]], figure size; None uses automatic sizing.
+    show_grid :
+        bool, display vertical guide grids. Defaults to False.
+    eps :
+        float, denominator offset for numerical stability. Defaults to 1e-12.
+
+    Returns
+    -------
+    None or Tuple[plt.Figure, List[plt.Axes]]
+        Figure and ``[ax_top, ax_violin, ax_bar]``, or
+        ``[ax_top, ax_violin, ax_scale, ax_bar]`` with scale bars. If
+        ``ana_data.options.output`` is set, save the transparent
+        ``cell_type_composition_along_NT_score_violin.pdf`` and return None.
+        Also returns None with a warning when fallback data/counts are
+        unavailable, no usable score centers or displayed types remain, or the
+        100-displayed-type limit is exceeded.
+
+    Raises
+    ------
+    ValueError
+        For invalid or incomplete annotations, ambiguous IDs or invalid NN data.
+    OSError
+        If required NN weight files cannot be read.
+    """
+
+    prepared = _prepare_cell_type_composition_nt_score_data_from_scratch(
+        ana_data, NTScore_df, cell_type_annotation_df, value_col, annotation_col,
+    )
+    if prepared is None:
+        return None
+    composition, scores, counts = prepared
+    if counts is None:
+        counts = _calculate_cell_type_count_bar_values_from_anadata(
+            ana_data, cell_types=composition.columns.tolist(), valid_index=scores.index,
+        )
+        if counts is None:
+            return None
+    default_top_name, default_count_name = _cell_type_composition_entity_labels(ana_data)
+    return plot_violin_cell_type_composition_along_NT_score(
+        ct_composition_df=composition, NT_score_df=scores, cell_types_counts_df=counts,
+        value_col=value_col, cell_type_order=cell_type_order,
+        renormalize_shown=renormalize_shown, palette=palette,
+        category_name=category_name, value_name=value_name,
+        count_name=default_count_name if count_name is None else count_name,
+        top_density_name=default_top_name if top_density_name is None else top_density_name,
+        bw_method=bw_method, grid_size=grid_size, max_violin_width=max_violin_width,
+        violin_width_scale=violin_width_scale, show_violin_scale_bar=show_violin_scale_bar,
+        show_fill=show_fill, fill_alpha=fill_alpha, linewidth=linewidth, top_color=top_color,
+        figsize=figsize, show_grid=show_grid, eps=eps, output_file_path=ana_data.options.output,
+    )
+
+
+def plot_kde_cell_type_composition_along_NT_score_from_scratch(
+    ana_data: AnaData,
+    NTScore_df: Optional[pd.DataFrame] = None,
+    cell_type_annotation_df: Optional[pd.DataFrame] = None,
+    cell_type_order: Optional[List[str]] = None,
+    value_col: str = "Niche_NTScore",
+    annotation_col: Optional[str] = "Cell_Type",
+    *,
+    renormalize_shown: bool = False,
+    palette: Optional[Union[List[str], Dict[str, str]]] = None,
+    bw_method: Any = None,
+    grid_size: int = 400,
+    figsize: Optional[Tuple[float, float]] = None,
+    eps: float = 1e-12,
+    **kwargs,
+) -> Optional[Tuple[plt.Figure, plt.Axes]]:
+    """Plot custom composition KDE using NN outputs and external DataFrames.
+
+    All parameters after ``annotation_col`` are keyword-only. Supplied inputs
+    use only NN outputs; omitted inputs use the corresponding AnaData data.
+    Omitted annotations emit a warning and bypass niche-weight recomputation.
+    Custom recomputation requires original within-sample NN metadata order,
+    but does not require coordinate files.
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData initialized from NN outputs; supplies metadata, sample paths,
+        reversal, output settings and stored data for omitted inputs.
+    NTScore_df :
+        Optional[pd.DataFrame], external scores indexed by observation ID.
+        Defaults to None, which uses ``ana_data.NT_score``. Extra IDs are
+        ignored silently; missing, non-numeric, NaN or infinite scores exclude
+        plotted centers only, not annotated neighbors.
+    cell_type_annotation_df :
+        Optional[pd.DataFrame], custom categorical labels or wide coding.
+        Defaults to None: warn and use ``ana_data.raw_cell_type_composition``
+        and stored cell-type codes, just like the AnaData wrapper. Supplied
+        annotations must cover all NN observations, including unscored
+        neighbors. Extra IDs are ignored silently; IDs must be unique and
+        non-missing and column names must be unique.
+    cell_type_order :
+        Optional[List[str]], display subset and order. Defaults to ascending
+        composition-weighted mean NT score. Hidden types become gray ``others``
+        when ``renormalize_shown=False``.
+    value_col :
+        str, column in supplied or stored scores. Defaults to ``Niche_NTScore``;
+        also determines the score-axis label through the base plotting function.
+    annotation_col :
+        Optional[str], categorical label column, default ``Cell_Type``. If None,
+        all columns are cell-type counts or fractions with finite non-negative
+        values and positive row totals; rows are normalized before applying
+        niche weights.
+        Ignored when ``cell_type_annotation_df`` is None.
+    renormalize_shown :
+        bool, normalize among displayed types only, omitting ``others``.
+        Defaults to False.
+    palette :
+        Optional[List[str] or Dict[str, str]], colors for custom cell types.
+        Auto-generated ``others`` overrides its palette entry with neutral gray.
+    bw_method :
+        Any, bandwidth method passed to ``scipy.stats.gaussian_kde``.
+    grid_size :
+        int, KDE evaluation-grid size. Defaults to 400.
+    figsize :
+        Optional[Tuple[float, float]], minimum figure size; None uses automatic
+        sizing, including expansion for the right-side legend.
+    eps :
+        float, denominator offset. Defaults to 1e-12.
+    kwargs :
+        Additional artist arguments passed only to ``matplotlib.axes.Axes.stackplot``.
+
+    Returns
+    -------
+    None or Tuple[plt.Figure, plt.Axes]
+        Figure and axis when ``ana_data.options.output`` is None. Otherwise
+        save transparent ``cell_type_composition_along_NT_score_kde.pdf`` with
+        tight bounds and return None. Also returns None with a warning when no
+        usable centers or displayed types remain, fallback data are unavailable,
+        or more than 100 types are selected.
+
+    Raises
+    ------
+    ValueError
+        For invalid annotations, ambiguous IDs or inconsistent NN data.
+    OSError
+        If required NN weight files cannot be read.
+    """
+
+    prepared = _prepare_cell_type_composition_nt_score_data_from_scratch(
+        ana_data, NTScore_df, cell_type_annotation_df, value_col, annotation_col,
+    )
+    if prepared is None:
+        return None
+    composition, scores, _ = prepared
+    return plot_kde_cell_type_composition_along_NT_score(
+        ct_composition_df=composition, NT_score_df=scores, value_col=value_col,
+        cell_type_order=cell_type_order, renormalize_shown=renormalize_shown,
+        palette=palette, bw_method=bw_method, grid_size=grid_size,
+        figsize=figsize, eps=eps, output_file_path=ana_data.options.output, **kwargs,
+    )
+
+
+def plot_hist_cell_type_composition_along_NT_score_from_scratch(
+    ana_data: AnaData,
+    NTScore_df: Optional[pd.DataFrame] = None,
+    cell_type_annotation_df: Optional[pd.DataFrame] = None,
+    cell_type_order: Optional[List[str]] = None,
+    value_col: str = "Niche_NTScore",
+    annotation_col: Optional[str] = "Cell_Type",
+    *,
+    renormalize_shown: bool = False,
+    palette: Optional[Union[List[str], Dict[str, str]]] = None,
+    bins: Any = 20,
+    figsize: Optional[Tuple[float, float]] = None,
+    eps: float = 1e-12,
+    **kwargs,
+) -> Optional[Tuple[plt.Figure, plt.Axes]]:
+    """Plot custom composition histograms using NN outputs and external DataFrames.
+
+    All parameters after ``annotation_col`` are keyword-only. Supplied inputs
+    use only NN outputs; omitted inputs independently use AnaData data. Omitted
+    annotations emit a warning and use stored composition without NN weights.
+    Custom recomputation requires original within-sample NN metadata order,
+    but does not require coordinate files.
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData initialized from NN outputs; supplies metadata, sample paths,
+        reversal, output settings and stored data for omitted inputs.
+    NTScore_df :
+        Optional[pd.DataFrame], external scores indexed by observation ID.
+        Defaults to None, which uses ``ana_data.NT_score``. Extra IDs are
+        ignored silently. Missing, non-numeric, NaN and infinite scores exclude
+        plotted centers only; annotated neighbors remain in niche calculations.
+    cell_type_annotation_df :
+        Optional[pd.DataFrame], custom annotations covering all NN observations.
+        Defaults to None: warn and use ``ana_data.raw_cell_type_composition``
+        and stored cell-type codes, as in the AnaData wrapper. Supplied extra
+        IDs are ignored silently; indices and columns must be unique and IDs
+        must be non-missing. Annotations and scores may have different orders.
+    cell_type_order :
+        Optional[List[str]], custom cell types to display, in the requested
+        order. Defaults to ascending composition-weighted mean NT score.
+        Hidden types become gray ``others`` unless ``renormalize_shown=True``.
+    value_col :
+        str, column in supplied or stored scores, default ``Niche_NTScore``. The base
+        function derives the score-axis label from this name.
+    annotation_col :
+        Optional[str], categorical label column, default ``Cell_Type``. None
+        selects wide cell-type counts or fractions; all values must be finite
+        and non-negative and every row must have positive total weight. Wide
+        coding is row-normalized before calculating niche composition.
+        Ignored when ``cell_type_annotation_df`` is None.
+    renormalize_shown :
+        bool, normalize only displayed types and do not add ``others``.
+        Defaults to False.
+    palette :
+        Optional[List[str] or Dict[str, str]], custom cell-type colors.
+        Auto-generated ``others`` uses neutral gray, overriding its palette entry.
+    bins :
+        Any, bins passed to ``numpy.histogram_bin_edges``. Defaults to 20.
+    figsize :
+        Optional[Tuple[float, float]], minimum figure size. None uses automatic
+        sizing; the figure expands as needed for the right-side legend.
+    eps :
+        float, denominator offset. Defaults to 1e-12.
+    kwargs :
+        Additional artist arguments passed only to ``matplotlib.axes.Axes.bar``.
+
+    Returns
+    -------
+    None or Tuple[plt.Figure, plt.Axes]
+        Figure and axis when ``ana_data.options.output`` is None. Otherwise
+        save transparent ``cell_type_composition_along_NT_score_hist.pdf`` with
+        tight bounds and return None. Also returns None with a warning when
+        centers or displayed types are unusable, fallback data are unavailable,
+        more than 100 types are selected, or histogram bins cannot be constructed.
+
+    Raises
+    ------
+    ValueError
+        For invalid annotations, ambiguous IDs or inconsistent NN data.
+    OSError
+        If required NN weight files cannot be read.
+    """
+
+    prepared = _prepare_cell_type_composition_nt_score_data_from_scratch(
+        ana_data, NTScore_df, cell_type_annotation_df, value_col, annotation_col,
+    )
+    if prepared is None:
+        return None
+    composition, scores, _ = prepared
+    return plot_hist_cell_type_composition_along_NT_score(
+        ct_composition_df=composition, NT_score_df=scores, value_col=value_col,
+        cell_type_order=cell_type_order, renormalize_shown=renormalize_shown,
+        palette=palette, bins=bins, figsize=figsize, eps=eps,
+        output_file_path=ana_data.options.output, **kwargs,
     )
 
 

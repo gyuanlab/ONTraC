@@ -8,7 +8,8 @@ Added:
 - `resolve_fontsize`, `text_width`, `text_height` and `select_and_order` helpers in `analysis.utils`, and `cal_nc_order_from_anadata` in `analysis.niche_cluster`
 - `AnaData.cell_type_coding_df` to load and cache cell-type coding with observation IDs and cell-type names
 - `cell_type_merge_dict` in the AnaData composition violin, KDE and histogram wrappers to combine original cell types into named groups, including anchor-cell/spot counts in the violin count panel. Unknown members warn and are ignored; invalid mappings, overlapping groups and conflicting names are rejected
-- Regression tests for cell- and spot-level composition plots, input preparation, ordering, merged groups, artist keyword arguments and saved outputs
+- `plot_violin_cell_type_composition_along_NT_score_from_scratch` and matching KDE/histogram APIs to rebuild composition from saved NN niche weights with supplied NT scores and custom categorical annotations or wide cell-type counts/fractions. Select score and annotation columns with `value_col` and `annotation_col`; custom recomputation uses sample-filtered metadata IDs and does not require coordinate files. Metadata must retain the original within-sample NN observation order
+- Regression tests for cell- and spot-level composition plots, input preparation, ordering, merged groups, scratch plotting, independent AnaData fallbacks, artist keyword arguments and saved outputs
 
 Changed:
 
@@ -19,6 +20,7 @@ Changed:
 - Expand private cell-type analysis helper docstrings with parameter, return-value and processing details
 - Merged composition plots use new group names for `cell_type_order` and `palette`, and violin plots also use them for `violin_width_scale`. Unmapped original types stay hidden but contribute to denominators; KDE and histogram plots include them in gray `others` unless `renormalize_shown=True`. KDE/histogram merging does not require violin count data, and `cell_type_merge_dict=None` preserves existing behavior
 - Place `cell_type_merge_dict` immediately after `cell_type_order` in the three AnaData composition plot wrappers. Only `ana_data` and `cell_type_order` accept positional arguments; all remaining plot controls are keyword-only
+- The scratch APIs independently fall back to `ana_data.NT_score` when `NTScore_df=None` and warn before using stored composition when `cell_type_annotation_df=None`. Both parameters default to None. Align supplied data by observation ID, silently ignore extra IDs, and exclude invalid scores only as plotted centers while retaining annotated neighbors. Custom annotations must cover all NN observations; violin bars use retained-anchor counts, and stored-composition KDE/histogram plots do not require count data
 
 Fixed:
 
