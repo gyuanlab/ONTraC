@@ -324,6 +324,30 @@ def test_violin_scale_and_custom_labels(nn_input):
     assert [label.get_text() for label in axes[2].texts] == ["50%"]
 
 
+@pytest.mark.parametrize("cut", [0, 1.5])
+def test_scratch_violin_cut_uses_retained_niche_composition_support(nn_input, cut):
+    nn_input.scores.loc["S1_1", "Niche_NTScore"] = np.nan
+    nn_input.scores = nn_input.scores.iloc[::-1]
+    nn_input.annotations = nn_input.annotations.iloc[::-1]
+    nn_input.ana.options.reverse = True
+    result = _plot(nn_input, "violin", cell_type_order=["A", "B", "C"], cut=cut)
+    finite_ids = nn_input.ana.meta_data_df.index.difference(["S1_1"], sort=False)
+    scores = 1 - nn_input.scores.loc[finite_ids, "Niche_NTScore"]
+    for row, name in enumerate(["A", "B", "C"]):
+        weights = nn_input.expected.loc[finite_ids, name]
+        observed = scores[weights > 0]
+        if cut:
+            kde = cell_type.gaussian_kde(observed, weights=weights[weights > 0])
+            extension = cut * np.sqrt(kde.covariance[0, 0])
+        else:
+            extension = 0
+        x = result[1][1].lines[2 * row].get_xdata()
+        assert x.min() == pytest.approx(observed.min() - extension)
+        assert x.max() == pytest.approx(observed.max() + extension)
+    assert all("Coordinates" not in sample for sample in nn_input.ana.rel_params["Data"])
+    assert [patch.get_width() for patch in result[1][-1].patches] == [2, 1, 2]
+
+
 @pytest.mark.parametrize("spot", [False, True])
 def test_wide_annotations_plot_in_all_families(nn_input, plot_family, spot):
     nn_input.annotations = pd.get_dummies(nn_input.annotations["Cell_Type"], dtype=float)

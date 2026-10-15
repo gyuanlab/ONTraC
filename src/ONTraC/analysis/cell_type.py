@@ -856,6 +856,89 @@ def _validate_cell_type_composition_palette(
     return validated_palette
 
 
+def _cell_type_composition_violin_grid(
+    data_df: pd.DataFrame,
+    value_col: str,
+    shown_cell_types: List[str],
+    bw_method: Any,
+    grid_size: int,
+    cut: float,
+) -> Tuple[np.ndarray, Dict[str, Tuple[float, float]]]:
+    """Build a shared KDE grid and per-cell-type violin drawing bounds.
+
+    Parameters
+    ----------
+    data_df :
+        pd.DataFrame, prevalidated finite scores and non-negative composition.
+        Every shown type must have positive total composition.
+    value_col :
+        str, NT-score column. Input alignment and cleaning happen upstream.
+    shown_cell_types :
+        List[str], displayed cell types whose drawing bounds are required.
+    bw_method :
+        Any, bandwidth method passed to weighted ``gaussian_kde``. Used to
+        determine the extension only when ``cut > 0``.
+    grid_size :
+        int, regular evaluation-grid size before adding exact support endpoints.
+    cut :
+        float, finite non-negative number of KDE bandwidths beyond each type's
+        observed score range. Zero trims to the minimum and maximum scores at
+        observations with positive composition for that type.
+
+    Returns
+    -------
+    Tuple[np.ndarray, Dict[str, Tuple[float, float]]]
+        Shared evaluation grid and mapping from type to lower/upper drawing
+        limits. The grid includes all exact endpoints, including singleton
+        supports, and can therefore contain more than ``grid_size`` points.
+
+    Raises
+    ------
+    ValueError
+        If ``cut`` is negative, non-finite or non-numeric.
+
+    Process logic
+    -------------
+    Retain the usual padded aggregate-density domain. For each type, find the
+    score range among its positive-weight observations, then extend by ``cut``
+    times its weighted KDE standard deviation. Singleton/constant scores use
+    the same fallback bandwidth as the density helper. Expand the shared grid
+    to cover these ranges and insert their exact endpoints, allowing outlines,
+    fills and baselines to stop precisely at the requested bounds. This only
+    changes drawing support, not KDE weights or composition denominators.
+    """
+
+    if (isinstance(cut, (bool, np.bool_)) or not isinstance(cut, (int, float, np.integer, np.floating))
+            or not np.isfinite(cut) or cut < 0):
+        raise ValueError("`cut` must be a finite non-negative number.")
+    values = data_df[value_col].to_numpy(dtype=float)
+    x_min, x_max = values.min(), values.max()
+    padding = 0.03 * (x_max - x_min) if x_max > x_min else 1
+    grid_min, grid_max = x_min - padding, x_max + padding
+    fallback_sigma = max((grid_max - grid_min) / 100, 1e-8)
+    bounds = {}
+    for cell_type in shown_cell_types:
+        weights = data_df[cell_type].to_numpy(dtype=float)
+        positive = weights > 0
+        observed = values[positive]
+        lower, upper = observed.min(), observed.max()
+        if cut > 0:
+            if len(observed) >= 2 and np.unique(observed).size >= 2:
+                kde = gaussian_kde(observed, weights=weights[positive], bw_method=bw_method)
+                bandwidth = float(np.sqrt(kde.covariance[0, 0]))
+            else:
+                bandwidth = fallback_sigma
+            lower -= cut * bandwidth
+            upper += cut * bandwidth
+        if not np.isfinite(lower) or not np.isfinite(upper):
+            raise ValueError("`cut` produces non-finite violin support bounds.")
+        bounds[cell_type] = (lower, upper)
+        grid_min, grid_max = min(grid_min, lower), max(grid_max, upper)
+    endpoints = np.array(list(bounds.values())).ravel()
+    x_grid = np.unique(np.concatenate((np.linspace(grid_min, grid_max, grid_size), endpoints)))
+    return x_grid, bounds
+
+
 def _calculate_cell_type_composition_density(
     data_df: pd.DataFrame,
     value_col: str,
@@ -863,6 +946,8 @@ def _calculate_cell_type_composition_density(
     shown_cell_types: List[str],
     bw_method: Any,
     grid_size: int,
+    *,
+    x_grid: Optional[np.ndarray] = None,
     renormalize_shown: bool,
     eps: float,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -883,33 +968,41 @@ def _calculate_cell_type_composition_density(
     bw_method :
         Optional bandwidth method for weighted KDE.
     grid_size :
-        int, number of points in the NT-score grid.
+        int, number of points in the NT-score grid when ``x_grid`` is None.
+    x_grid :
+        Optional[np.ndarray], keyword-only, precomputed increasing evaluation
+        grid that overrides ``grid_size``. If None, build the usual padded grid
+        with ``grid_size`` points. Violin callers provide a grid containing
+        their exact per-type support endpoints.
     renormalize_shown :
-        bool, whether to normalize only among ``shown_cell_types``.
+        bool, keyword-only, whether to normalize only among ``shown_cell_types``.
     eps :
-        float, denominator offset that avoids division by zero.
+        float, keyword-only denominator offset that avoids division by zero.
 
     Returns
     -------
     Tuple[np.ndarray, np.ndarray, np.ndarray]
         ``x_grid``, total weighted density over all cell types, and a matrix of
         shown-cell-type composition values with shape
-        ``(len(shown_cell_types), grid_size)``.
+        ``(len(shown_cell_types), len(x_grid))``.
 
     Process logic
     -------------
-    A padded NT-score grid is built from the finite score range. Each cell type
-    gets a count-weighted KDE using its composition as weights. Shown densities
-    are divided either by their own sum or by the sum across all denominator
-    cell types. A separate total-density curve is computed from row-wise total
-    composition across ``all_cell_types``."""
+    Unless provided, a padded NT-score grid is built from the finite score
+    range. Each cell type gets a count-weighted KDE using its composition as
+    weights. Shown densities are divided either by their own sum or by the sum
+    across all denominator cell types. A separate total-density curve is computed from row-wise total
+    composition across ``all_cell_types``. The fallback bandwidth is derived
+    from the original padded score range, even when a custom grid extends
+    further, so drawing-domain changes do not change fallback smoothing."""
 
     values = data_df[value_col].to_numpy(dtype=float)
     x_min = data_df[value_col].min()
     x_max = data_df[value_col].max()
     x_padding = 0.03 * (x_max - x_min) if x_max > x_min else 1
-    x_grid = np.linspace(x_min - x_padding, x_max + x_padding, grid_size)
-    fallback_sigma = (x_grid.max() - x_grid.min()) / 100
+    if x_grid is None:
+        x_grid = np.linspace(x_min - x_padding, x_max + x_padding, grid_size)
+    fallback_sigma = ((x_max + x_padding) - (x_min - x_padding)) / 100
 
     category_density_all = {}
     for cell_type in all_cell_types:
@@ -1222,6 +1315,8 @@ def plot_violin_cell_type_composition_along_NT_score(
     top_density_name: str = "All cells",
     bw_method: Any = None,
     grid_size: int = 400,
+    *,
+    cut: float = 0,
     max_violin_width: float = 0.35,
     violin_width_scale: Optional[Union[float, Dict[str, float]]] = None,
     show_violin_scale_bar: Optional[bool] = None,
@@ -1238,6 +1333,7 @@ def plot_violin_cell_type_composition_along_NT_score(
 
     This function trusts its input tables. Perform data checks, cleaning and
     index alignment before calling it, or use the AnaData wrapper.
+    All parameters after ``grid_size`` are keyword-only.
 
     Parameters
     ----------
@@ -1274,7 +1370,16 @@ def plot_violin_cell_type_composition_along_NT_score(
     bw_method :
         Optional, bandwidth method passed to ``scipy.stats.gaussian_kde``.
     grid_size :
-        int, number of NT-score grid points used for KDE evaluation.
+        int, regular NT-score grid size. Exact violin support endpoints are
+        inserted as additional evaluation points.
+    cut :
+        float, keyword-only, finite non-negative number of KDE bandwidths to
+        extend each violin beyond its observed NT-score range. Defaults to 0,
+        trimming outlines, fills and baselines to the minimum/maximum score
+        among observations with positive composition for that cell type.
+        Positive values use the type's weighted KDE bandwidth, or the Gaussian
+        fallback bandwidth for singleton/identical scores. Does not truncate
+        KDE weights, composition denominators, top density or count bars.
     max_violin_width :
         float, base half-width for cell types with ``violin_width_scale=1``.
     violin_width_scale :
@@ -1311,7 +1416,13 @@ def plot_violin_cell_type_composition_along_NT_score(
     -------
     None or Tuple[plt.Figure, List[plt.Axes]]. The axes list is
     ``[ax_top, ax_violin, ax_bar]`` by default, or
-    ``[ax_top, ax_violin, ax_scale, ax_bar]`` when scale bars are shown."""
+    ``[ax_top, ax_violin, ax_scale, ax_bar]`` when scale bars are shown.
+
+    Raises
+    ------
+    ValueError
+        If ``cut`` is negative, non-finite, non-numeric or produces non-finite
+        support bounds, or if violin width-scale controls are invalid."""
 
     prepared_data = _prepare_cell_type_composition_plot_data(
         ct_composition_df=ct_composition_df,
@@ -1327,6 +1438,9 @@ def plot_violin_cell_type_composition_along_NT_score(
 
     n_categories = len(shown_cell_types)
     y_positions = np.arange(n_categories)
+    violin_grid, violin_bounds = _cell_type_composition_violin_grid(
+        data, value_col, shown_cell_types, bw_method, grid_size, cut,
+    )
     x_grid, density_all, composition_matrix = _calculate_cell_type_composition_density(
         data_df=data,
         value_col=value_col,
@@ -1334,6 +1448,7 @@ def plot_violin_cell_type_composition_along_NT_score(
         shown_cell_types=shown_cell_types,
         bw_method=bw_method,
         grid_size=grid_size,
+        x_grid=violin_grid,
         renormalize_shown=renormalize_shown,
         eps=eps,
     )
@@ -1401,21 +1516,26 @@ def plot_violin_cell_type_composition_along_NT_score(
 
     for i, cell_type in enumerate(shown_cell_types):
         color = validated_palette[cell_type]
-        width = composition_matrix[i, :] * max_violin_width * width_scale[cell_type]
+        lower, upper = violin_bounds[cell_type]
+        in_support = (x_grid >= lower) & (x_grid <= upper)
+        row_grid = x_grid[in_support]
+        width = composition_matrix[i, in_support] * max_violin_width * width_scale[cell_type]
         y_lower = i - width
         y_upper = i + width
         ax_violin.hlines(
             y=i,
-            xmin=x_grid.min(),
-            xmax=x_grid.max(),
+            xmin=lower,
+            xmax=upper,
             color=color,
             linewidth=0.8,
             alpha=0.8,
         )
         if show_fill:
-            ax_violin.fill_between(x_grid, y_lower, y_upper, color=color, alpha=fill_alpha, linewidth=0)
-        ax_violin.plot(x_grid, y_upper, color=color, linewidth=linewidth)
-        ax_violin.plot(x_grid, y_lower, color=color, linewidth=linewidth)
+            ax_violin.fill_between(row_grid, y_lower, y_upper, color=color, alpha=fill_alpha, linewidth=0)
+        ax_violin.plot(row_grid, y_upper, color=color, linewidth=linewidth)
+        ax_violin.plot(row_grid, y_lower, color=color, linewidth=linewidth)
+        if lower == upper:
+            ax_violin.vlines(lower, y_lower[0], y_upper[0], color=color, linewidth=linewidth)
 
     ax_violin.set_yticks(y_positions)
     ax_violin.set_yticklabels(shown_cell_types)
@@ -1499,6 +1619,7 @@ def plot_violin_cell_type_composition_along_NT_score_from_anadata(
     top_density_name: Optional[str] = None,
     bw_method: Any = None,
     grid_size: int = 400,
+    cut: float = 0,
     max_violin_width: float = 0.35,
     violin_width_scale: Optional[Union[float, Dict[str, float]]] = None,
     show_violin_scale_bar: Optional[bool] = None,
@@ -1563,7 +1684,14 @@ def plot_violin_cell_type_composition_along_NT_score_from_anadata(
     bw_method :
         Optional, bandwidth method passed to ``scipy.stats.gaussian_kde``.
     grid_size :
-        int, number of NT-score grid points used for KDE evaluation.
+        int, regular KDE grid size, plus exact per-type support endpoints.
+    cut :
+        float, finite non-negative KDE-bandwidth extension beyond each type's
+        observed NT-score range. Defaults to 0: trim each violin to scores at
+        retained observations with positive composition for that type (or
+        merged group). Positive values use the weighted KDE bandwidth, with a
+        Gaussian fallback for singleton/identical scores. Affects only violin
+        drawing support, not composition denominators, top density or counts.
     max_violin_width :
         float, base half-width for cell types with ``violin_width_scale=1``.
     violin_width_scale :
@@ -1657,6 +1785,7 @@ def plot_violin_cell_type_composition_along_NT_score_from_anadata(
         top_density_name=top_density_name,
         bw_method=bw_method,
         grid_size=grid_size,
+        cut=cut,
         max_violin_width=max_violin_width,
         violin_width_scale=violin_width_scale,
         show_violin_scale_bar=show_violin_scale_bar,
@@ -2480,6 +2609,7 @@ def plot_violin_cell_type_composition_along_NT_score_from_scratch(
     top_density_name: Optional[str] = None,
     bw_method: Any = None,
     grid_size: int = 400,
+    cut: float = 0,
     max_violin_width: float = 0.35,
     violin_width_scale: Optional[Union[float, Dict[str, float]]] = None,
     show_violin_scale_bar: Optional[bool] = None,
@@ -2547,7 +2677,15 @@ def plot_violin_cell_type_composition_along_NT_score_from_scratch(
     bw_method :
         Any, bandwidth method passed to ``scipy.stats.gaussian_kde``.
     grid_size :
-        int, KDE evaluation-grid size. Defaults to 400.
+        int, regular KDE grid size, plus exact per-type support endpoints.
+        Defaults to 400 regular points.
+    cut :
+        float, finite non-negative KDE-bandwidth extension beyond each type's
+        observed NT-score range. Defaults to 0: trim to scores at retained
+        centers with positive niche composition for that type, after NN
+        reconstruction or stored-composition fallback. Positive values use the
+        weighted KDE bandwidth, with a Gaussian fallback for singleton/identical
+        scores. Does not change composition denominators, top density or counts.
     max_violin_width :
         float, base half-width for a width scale of one. Defaults to 0.35.
     violin_width_scale :
@@ -2588,7 +2726,8 @@ def plot_violin_cell_type_composition_along_NT_score_from_scratch(
     Raises
     ------
     ValueError
-        For invalid or incomplete annotations, ambiguous IDs or invalid NN data.
+        For invalid or incomplete annotations, ambiguous IDs, invalid NN data
+        or invalid ``cut``/violin-width controls.
     OSError
         If required NN weight files cannot be read.
     """
@@ -2613,7 +2752,7 @@ def plot_violin_cell_type_composition_along_NT_score_from_scratch(
         category_name=category_name, value_name=value_name,
         count_name=default_count_name if count_name is None else count_name,
         top_density_name=default_top_name if top_density_name is None else top_density_name,
-        bw_method=bw_method, grid_size=grid_size, max_violin_width=max_violin_width,
+        bw_method=bw_method, grid_size=grid_size, cut=cut, max_violin_width=max_violin_width,
         violin_width_scale=violin_width_scale, show_violin_scale_bar=show_violin_scale_bar,
         show_fill=show_fill, fill_alpha=fill_alpha, linewidth=linewidth, top_color=top_color,
         figsize=figsize, show_grid=show_grid, eps=eps, output_file_path=ana_data.options.output,
