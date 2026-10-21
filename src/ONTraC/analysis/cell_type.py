@@ -561,6 +561,81 @@ def _prepare_cell_type_composition_nt_score_data_from_anadata(
     return composition, scores
 
 
+def _validate_cell_type_merge_dict(
+    cell_types: List[str],
+    cell_type_merge_dict: Dict[str, List[str]],
+    plot_name: str = "cell type composition plot",
+) -> Optional[Tuple[Dict[str, List[str]], List[str]]]:
+    """Resolve disjoint merge groups while retaining unmapped denominator types.
+
+    Parameters
+    ----------
+    cell_types :
+        List[str], original cell-type names in their input column order.
+    cell_type_merge_dict :
+        Dict[str, List[str]], new group names mapped to original member names.
+    plot_name :
+        str, plot description used when no usable groups remain.
+
+    Returns
+    -------
+    None or Tuple[Dict[str, List[str]], List[str]]
+        Validated groups and unmapped original names. Unknown members warn and
+        are ignored; duplicate members within a group count once. Empty groups
+        are skipped. Warn and return None if no usable groups remain.
+
+    Raises
+    ------
+    ValueError
+        For malformed mappings, overlapping groups, reserved group names or
+        names colliding with unmapped types.
+
+    Process logic
+    -------------
+    Validate against the original names before summing anything, so groups
+    cannot reference newly created groups or double-count a source type.
+    Preserve mapping order and input column order without changing inputs.
+    ``Niche_NTScore`` and ``others`` remain reserved across plotting families.
+    """
+
+    if not isinstance(cell_type_merge_dict, dict):
+        raise ValueError("`cell_type_merge_dict` must be a dict mapping group names to lists of cell types.")
+    original_cell_types = set(cell_types)
+    merge_groups = {}
+    member_groups = {}
+    for group, members in cell_type_merge_dict.items():
+        if not isinstance(group, str) or not group.strip():
+            raise ValueError("Merge group names must be non-empty strings.")
+        if group in {"Niche_NTScore", "others"}:
+            raise ValueError(f"Merge group name `{group}` is reserved for plotting.")
+        if not isinstance(members, list) or any(not isinstance(member, str) for member in members):
+            raise ValueError(f"Members of merge group `{group}` must be a list of cell-type names.")
+        members = list(dict.fromkeys(members))
+        unknown = [member for member in members if member not in original_cell_types]
+        if unknown:
+            warning(f"Unknown cell types in merge group `{group}` ignored: {unknown}.")
+        valid = [member for member in members if member in original_cell_types]
+        if not valid:
+            warning(f"No valid cell types in merge group `{group}`. Skip this group.")
+            continue
+        for member in valid:
+            if member in member_groups:
+                raise ValueError(
+                    f"Cell type `{member}` belongs to multiple merge groups: "
+                    f"`{member_groups[member]}` and `{group}`."
+                )
+            member_groups[member] = group
+        merge_groups[group] = valid
+    if not merge_groups:
+        warning(f"No usable cell type merge groups. Skip {plot_name}.")
+        return None
+    unmapped = [name for name in cell_types if name not in member_groups]
+    collisions = [group for group in merge_groups if group in unmapped]
+    if collisions:
+        raise ValueError(f"Merge group names collide with unmapped cell types: {collisions}.")
+    return merge_groups, unmapped
+
+
 def _merge_cell_type_composition_columns(
     ct_composition_df: pd.DataFrame,
     NT_score_df: pd.DataFrame,
@@ -614,45 +689,10 @@ def _merge_cell_type_composition_columns(
     histogram callers use this helper without loading count data.
     """
 
-    if not isinstance(cell_type_merge_dict, dict):
-        raise ValueError("`cell_type_merge_dict` must be a dict mapping group names to lists of cell types.")
-
-    original_cell_types = set(ct_composition_df.columns)
-    merge_groups = {}
-    member_groups = {}
-    for group, members in cell_type_merge_dict.items():
-        if not isinstance(group, str) or not group.strip():
-            raise ValueError("Merge group names must be non-empty strings.")
-        if group in {"Niche_NTScore", "others"}:
-            raise ValueError(f"Merge group name `{group}` is reserved for plotting.")
-        if not isinstance(members, list) or any(not isinstance(member, str) for member in members):
-            raise ValueError(f"Members of merge group `{group}` must be a list of cell-type names.")
-
-        members = list(dict.fromkeys(members))
-        unknown_members = [member for member in members if member not in original_cell_types]
-        if unknown_members:
-            warning(f"Unknown cell types in merge group `{group}` ignored: {unknown_members}.")
-        valid_members = [member for member in members if member in original_cell_types]
-        if not valid_members:
-            warning(f"No valid cell types in merge group `{group}`. Skip this group.")
-            continue
-        for member in valid_members:
-            if member in member_groups:
-                raise ValueError(
-                    f"Cell type `{member}` belongs to multiple merge groups: "
-                    f"`{member_groups[member]}` and `{group}`."
-                )
-            member_groups[member] = group
-        merge_groups[group] = valid_members
-
-    if not merge_groups:
-        warning("No usable cell type merge groups. Skip cell type composition plot.")
+    validated = _validate_cell_type_merge_dict(ct_composition_df.columns.tolist(), cell_type_merge_dict)
+    if validated is None:
         return None
-
-    unmapped_cell_types = [cell_type for cell_type in ct_composition_df.columns if cell_type not in member_groups]
-    collisions = [group for group in merge_groups if group in unmapped_cell_types]
-    if collisions:
-        raise ValueError(f"Merge group names collide with unmapped cell types: {collisions}.")
+    merge_groups, unmapped_cell_types = validated
 
     merged_composition = pd.DataFrame(
         {group: ct_composition_df[members].sum(axis=1) for group, members in merge_groups.items()},
@@ -3778,9 +3818,73 @@ def plot_cell_type_dis_across_niche_cluster_from_anadata(ana_data: AnaData) -> O
     )
 
 
+def _cell_type_distribution_from_assignments(
+    niche_cluster_assign_df: pd.DataFrame,
+    coding_df: pd.DataFrame,
+) -> Optional[pd.DataFrame]:
+    """Aggregate aligned anchor annotations with hard or soft cluster weights.
+
+    Parameters
+    ----------
+    niche_cluster_assign_df :
+        pd.DataFrame, observation-ID-indexed non-negative membership weights,
+        with one column per niche cluster. Entirely missing or zero-weight rows
+        are unassigned and ignored. Partially missing/invalid weights raise.
+    coding_df :
+        pd.DataFrame, finite non-negative annotation coding indexed by anchor
+        ID, with cell types as columns. Values retain their count/fraction units.
+
+    Returns
+    -------
+    None or pd.DataFrame
+        ``membership.T @ coding`` with original cluster and cell-type names.
+        Warn and return None when no common assigned anchors remain.
+
+    Raises
+    ------
+    ValueError
+        For ambiguous IDs/columns or non-finite, negative or non-numeric values.
+
+    Process logic
+    -------------
+    Align the two tables by ID in coding order, ignoring extra IDs silently.
+    Remove unassigned anchors, then multiply without normalizing either input.
+    Thus categorical labels count anchors and wide annotations retain supplied
+    abundances; no NT scores, niche-weight matrices or coordinates are used.
+    Inputs are never modified.
+    """
+
+    for name, table in [("niche-cluster assignments", niche_cluster_assign_df), ("annotation coding", coding_df)]:
+        if not isinstance(table, pd.DataFrame):
+            raise ValueError(f"{name} must be a DataFrame.")
+        if not table.index.is_unique or table.index.hasnans or not table.columns.is_unique or table.columns.hasnans:
+            raise ValueError(f"{name} must have unique, non-missing IDs and column names.")
+    ids = coding_df.index[coding_df.index.isin(niche_cluster_assign_df.index)]
+    weights = niche_cluster_assign_df.reindex(ids)
+    weights = weights.loc[~weights.isna().all(axis=1)]
+    weights = weights.apply(pd.to_numeric, errors="coerce")
+    coding = coding_df.reindex(weights.index).apply(pd.to_numeric, errors="coerce")
+    for name, table in [("niche-cluster weights", weights), ("annotation coding", coding)]:
+        if any(pd.api.types.is_complex_dtype(dtype) for dtype in table.dtypes):
+            raise ValueError(f"{name} must be finite non-negative real numbers.")
+        values = table.to_numpy(dtype=float, na_value=np.nan)
+        if not np.isfinite(values).all() or (values < 0).any():
+            raise ValueError(f"{name} must be finite non-negative real numbers.")
+    weights = weights.loc[weights.sum(axis=1) > 0]
+    if weights.empty or coding.shape[1] == 0:
+        warning("No common assigned observations. Skip cell type enrichment visualization.")
+        return None
+    values = weights.to_numpy(dtype=float).T @ coding.loc[weights.index].to_numpy(dtype=float)
+    if not np.isfinite(values).all():
+        raise ValueError("Aggregated cell-type abundance must be finite.")
+    return pd.DataFrame(values, index=weights.columns.copy(), columns=coding.columns.copy())
+
+
 def _cal_cell_type_dis_in_niche_clusters(
     ana_data: AnaData,
     cell_ids: Optional[pd.Index] = None,
+    *,
+    niche_cluster_assign_df: Optional[pd.DataFrame] = None,
 ) -> Optional[pd.DataFrame]:
     """Calculate the cell type distribution in each niche cluster.
 
@@ -3790,6 +3894,9 @@ def _cal_cell_type_dis_in_niche_clusters(
         AnaData, the data for analysis.
     cell_ids :
         Optional[pd.Index], only count these cells (spots). Defaults to all cells.
+    niche_cluster_assign_df :
+        Optional[pd.DataFrame], external anchor-level cluster weights. None
+        loads ``ana_data.cell_level_niche_cluster_assign``.
 
     Returns
     -------
@@ -3798,39 +3905,197 @@ def _cal_cell_type_dis_in_niche_clusters(
         as columns. Returns None when niche-cluster assignments, cell-type codes
         or selected cells are unavailable.
 
+    Raises
+    ------
+    ValueError
+        For ambiguous IDs, missing coding columns or invalid coding/weights.
+
     Process logic
     -------------
-    Metadata is joined with cell-level niche-cluster assignments and optionally
-    subset by ``cell_ids``. Cell labels are converted to a one-hot matrix using
-    ``ana_data.cell_type_codes`` as the column order. Matrix multiplication of
-    cluster assignment weights by the one-hot labels gives cell-type abundance
-    per niche cluster."""
+    Select metadata anchors by ID, then encode cell labels using stored codes.
+    Spot-level metadata (``Spot_ID``) or metadata without ``Cell_Type`` uses
+    ``cell_type_coding_df`` instead. Multiply aligned cluster memberships by
+    coding, preserving cluster names and raw annotation units. Unassigned
+    anchors are ignored. Missing stored inputs warn and return None; ambiguous
+    IDs or invalid coding/weights raise ValueError. Inputs are not modified.
+    """
 
-    if ana_data.cell_level_niche_cluster_assign is None:
+    assignments = ana_data.cell_level_niche_cluster_assign if niche_cluster_assign_df is None else niche_cluster_assign_df
+    if assignments is None:
         warning("No niche cluster assign data found.")
         return None
+    if not isinstance(assignments, pd.DataFrame):
+        raise ValueError("Niche-cluster assignments must be a DataFrame.")
     if ana_data.cell_type_codes is None:
         warning("No cell type codes found.")
         return None
 
-    data_df = ana_data.meta_data_df.join(ana_data.cell_level_niche_cluster_assign)
+    metadata = ana_data.meta_data_df
+    if not metadata.index.is_unique or metadata.index.hasnans:
+        raise ValueError("Metadata observation IDs must be unique and non-missing.")
+    data_df = metadata.loc[metadata.index.isin(assignments.index)]
     if cell_ids is not None:
-        data_df = data_df.loc[cell_ids]
+        data_df = data_df.loc[data_df.index.isin(cell_ids)]
     if data_df.shape[0] == 0:
         warning("No cell found.")
         return None
 
-    t = pd.CategoricalDtype(categories=ana_data.cell_type_codes["Cell_Type"], ordered=True)
-    cell_type = data_df["Cell_Type"].astype(t)
-    cell_type_one_hot = np.zeros(shape=(data_df.shape[0], ana_data.cell_type_codes.shape[0]))
-    known = np.asarray(cell_type.cat.codes) >= 0  # cell types absent from the codes are not counted
-    cell_type_one_hot[np.arange(data_df.shape[0])[known], np.asarray(cell_type.cat.codes)[known]] = 1
-    cell_type_dis = np.matmul(
-        data_df[ana_data.cell_level_niche_cluster_assign.columns].T, cell_type_one_hot
-    )  # n_clusters x n_cell_types
-    cell_type_dis_df = pd.DataFrame(cell_type_dis)
-    cell_type_dis_df.columns = ana_data.cell_type_codes["Cell_Type"]
-    return cell_type_dis_df
+    cell_types = ana_data.cell_type_codes["Cell_Type"].tolist()
+    if data_df.index.name == "Spot_ID" or "Cell_Type" not in data_df.columns:
+        try:
+            coding = getattr(ana_data, "cell_type_coding_df", None)
+        except OSError:
+            coding = None
+        if coding is None:
+            warning("No cell type coding found. Skip cell type distribution in niche clusters.")
+            return None
+        missing = [name for name in cell_types if name not in coding.columns]
+        if missing:
+            raise ValueError(f"Cell type coding is missing columns: {missing}.")
+        if not coding.index.is_unique or not coding.columns.is_unique:
+            raise ValueError("Cell type coding IDs and column names must be unique.")
+        coding = coding.reindex(index=data_df.index, columns=cell_types)
+    else:
+        labels = pd.Categorical(data_df["Cell_Type"], categories=cell_types)
+        coding = pd.get_dummies(labels, dtype=float)
+        coding.index = data_df.index
+        coding.columns = pd.Index(cell_types)
+    return _cell_type_distribution_from_assignments(assignments, coding)
+
+
+def _prepare_cell_type_enrichment_from_scratch(
+    ana_data: AnaData,
+    cell_type_annotation_df: Optional[pd.DataFrame],
+    niche_cluster_assign_df: Optional[pd.DataFrame],
+    annotation_col: Optional[str],
+) -> Optional[pd.DataFrame]:
+    """Prepare anchor-level enrichment abundances from independent custom inputs.
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData, source of metadata and any omitted assignments/annotations.
+    cell_type_annotation_df :
+        Optional[pd.DataFrame], categorical annotations or wide counts/fractions
+        indexed by observation ID. None warns and uses stored annotations.
+    niche_cluster_assign_df :
+        Optional[pd.DataFrame], hard/soft cluster weights indexed by observation
+        ID. None uses ``ana_data.cell_level_niche_cluster_assign``.
+    annotation_col :
+        Optional[str], categorical column; None selects wide numeric coding.
+
+    Returns
+    -------
+    None or pd.DataFrame
+        Cluster-by-cell-type abundances. Warn and return None for missing
+        assignments or when metadata, annotations and assigned IDs do not overlap.
+
+    Raises
+    ------
+    ValueError
+        For duplicate/missing IDs, invalid annotations or invalid membership weights.
+
+    Process logic
+    -------------
+    Resolve the two optional inputs independently. Custom annotations use only
+    IDs shared with metadata and assignments; extra IDs are ignored silently.
+    Validate and encode those annotations, then aggregate anchor coding with
+    membership weights. Do not compute neighborhood composition, load NT scores
+    or require NN weights/coordinates. Caller tables are not modified.
+    """
+
+    assignments = ana_data.cell_level_niche_cluster_assign if niche_cluster_assign_df is None else niche_cluster_assign_df
+    if assignments is None:
+        warning("No niche cluster assign data found. Skip cell type enrichment from scratch.")
+        return None
+    if not isinstance(assignments, pd.DataFrame):
+        raise ValueError("Niche-cluster assignments must be a DataFrame.")
+    if cell_type_annotation_df is None:
+        warning("`cell_type_annotation_df` is None. Using cell type annotations from AnaData.")
+        return _cal_cell_type_dis_in_niche_clusters(ana_data, niche_cluster_assign_df=assignments)
+    metadata = ana_data.meta_data_df
+    for name, table in [("Metadata", metadata), ("Assignments", assignments), ("Annotations", cell_type_annotation_df)]:
+        if not isinstance(table, pd.DataFrame):
+            raise ValueError(f"{name} must be a DataFrame.")
+        if not table.index.is_unique or table.index.hasnans or not table.columns.is_unique:
+            raise ValueError(f"{name} IDs and columns must be unique; IDs must be non-missing.")
+    ids = metadata.index[metadata.index.isin(assignments.index) & metadata.index.isin(cell_type_annotation_df.index)]
+    if len(ids) == 0:
+        warning("No common observations. Skip cell type enrichment from scratch.")
+        return None
+    coding = _prepare_scratch_cell_type_annotation_data(cell_type_annotation_df, ids, annotation_col, "Niche_NTScore")
+    return _cell_type_distribution_from_assignments(assignments, coding)
+
+
+def _merge_cell_type_enrichment_plot_data(
+    cell_type_dis_df: pd.DataFrame,
+    background_dis_df: Optional[pd.DataFrame],
+    cell_type_merge_dict: Dict[str, List[str]],
+    cell_type_order: Optional[List[str]],
+) -> Optional[Tuple[pd.DataFrame, Optional[pd.DataFrame], List[str]]]:
+    """Merge abundances in foreground and background before enrichment normalization.
+
+    Parameters
+    ----------
+    cell_type_dis_df :
+        pd.DataFrame, cluster-by-original-cell-type abundances.
+    background_dis_df :
+        Optional[pd.DataFrame], background abundances in the same original
+        cell-type schema. It must cover all foreground cell-type columns.
+    cell_type_merge_dict :
+        Dict[str, List[str]], disjoint new groups mapped to original names.
+    cell_type_order :
+        Optional[List[str]], displayed new groups in exact order. None follows
+        mapping order. Unmapped original types cannot be selected for display.
+
+    Returns
+    -------
+    None or Tuple[pd.DataFrame, Optional[pd.DataFrame], List[str]]
+        Merged foreground, optional merged background and display order. Hidden
+        unmapped types remain in both tables to preserve denominators and sizes.
+        Warn and return None when no usable groups/displayed groups remain.
+
+    Raises
+    ------
+    ValueError
+        For duplicate columns, invalid merge mappings or incomplete backgrounds.
+
+    Process logic
+    -------------
+    Validate the mapping once against original columns. Coerce abundances to
+    non-negative finite numbers, sum source columns before normalization in
+    both tables and retain unmapped columns unchanged. Never sum log2 fold
+    changes: the ratio must be recalculated from merged abundances. Zero groups
+    in a sample remain eligible when positive in the dataset background.
+    Inputs and mapping are not modified.
+    """
+
+    if not cell_type_dis_df.columns.is_unique:
+        raise ValueError("Cell type distribution columns must be unique.")
+    validated = _validate_cell_type_merge_dict(
+        cell_type_dis_df.columns.tolist(), cell_type_merge_dict, "cell type enrichment visualization",
+    )
+    if validated is None:
+        return None
+    groups, unmapped = validated
+    shown = select_and_order(list(groups), order=cell_type_order, item_name="merged cell type")
+    if not shown:
+        warning("No merged cell types to show. Skip cell type enrichment visualization.")
+        return None
+    merged_tables = []
+    for table in [cell_type_dis_df, background_dis_df]:
+        if table is None:
+            merged_tables.append(None)
+            continue
+        if not table.columns.is_unique:
+            raise ValueError("Cell type distribution columns must be unique.")
+        missing = [name for name in cell_type_dis_df.columns if name not in table.columns]
+        if missing:
+            raise ValueError(f"Background distribution is missing source cell types: {missing}.")
+        numeric = table.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], 0).fillna(0).clip(lower=0)
+        merged = pd.DataFrame({group: numeric[members].sum(axis=1) for group, members in groups.items()}, index=table.index)
+        merged_tables.append(pd.concat([merged, numeric[unmapped]], axis=1))
+    return merged_tables[0], merged_tables[1], shown
 
 
 def _cal_cell_type_enrichment(
@@ -3977,6 +4242,46 @@ def _format_niche_cluster_enrichment_labels(
     return labels
 
 
+def _fit_cell_type_enrichment_figure(fig: plt.Figure) -> None:
+    """Expand an automatically sized enrichment canvas to contain rendered text.
+
+    Parameters
+    ----------
+    fig :
+        matplotlib.figure.Figure, completed heatmap/colorbar figure with all
+        titles, annotations and tick labels already attached.
+
+    Returns
+    -------
+    None
+        Update canvas size and axes positions in place; never shrink it.
+
+    Process logic
+    -------------
+    Draw once to measure real font extents rather than estimated glyph widths.
+    Add only missing outside margins and translate the axes in physical inches,
+    retaining square heatmap cells and font sizes. This handles long headers
+    and colorbars wider than a one-/two-column merged heatmap. Explicit caller
+    figure sizes do not use this adjustment.
+    """
+
+    fig.canvas.draw()
+    labels = [label for ax in fig.axes for label in (ax.xaxis.label, ax.yaxis.label) if label.get_text()]
+    # Matplotlib's layout-only axis bounds can omit the full horizontal label width.
+    bounds = fig.get_tightbbox(bbox_extra_artists=fig.get_default_bbox_extra_artists() + labels)
+    width, height = fig.get_size_inches()
+    left, bottom = max(0, .05 - bounds.x0), max(0, .05 - bounds.y0)
+    right, top = max(0, bounds.x1 + .05 - width), max(0, bounds.y1 + .05 - height)
+    if left + bottom + right + top == 0:
+        return
+    positions = [ax.get_position().bounds for ax in fig.axes]
+    new_width, new_height = width + left + right, height + bottom + top
+    fig.set_size_inches(new_width, new_height)
+    for ax, (x, y, w, h) in zip(fig.axes, positions):
+        ax.set_position([(x * width + left) / new_width, (y * height + bottom) / new_height,
+                         w * width / new_width, h * height / new_height])
+
+
 def _cell_type_enrichment_layout(
     row_labels: List[str],
     col_labels: List[str],
@@ -4049,7 +4354,7 @@ def _cell_type_enrichment_layout(
 
     if figsize is None:
         heatmap_width, heatmap_height = cell_size * n_cols, cell_size * n_rows
-        cbar_width = min(heatmap_width, max(cbar_label_width, 1.8))
+        cbar_width = max(min(heatmap_width, cbar_label_width), 1.8 * subtitle_fontsize / 10)
         right = max(
             0.15,
             title_width - heatmap_width,
@@ -4063,7 +4368,7 @@ def _cell_type_enrichment_layout(
             warning("The given `figsize` is too small for the labels and header. Labels may overlap.")
             cell_size = 0.05
         heatmap_width, heatmap_height = cell_size * n_cols, cell_size * n_rows
-        cbar_width = min(heatmap_width, max(cbar_label_width, 1.8))
+        cbar_width = max(min(heatmap_width, cbar_label_width), 1.8 * subtitle_fontsize / 10)
 
     # the colorbar sits above the title, right aligned with the heatmap
     cbar_bottom = bottom + heatmap_height + subtitle_height + title_height + 2 * text_height(subtitle_fontsize)
@@ -4090,6 +4395,8 @@ def plot_cell_type_enrichment_in_niche_clusters(
     cell_type_dis_df: pd.DataFrame,
     background_dis_df: Optional[pd.DataFrame] = None,
     cell_type_order: Optional[List[str]] = None,
+    *,
+    cell_type_merge_dict: Optional[Dict[str, List[str]]] = None,
     niche_cluster_order: Optional[List[str]] = None,
     niche_cluster_names: Optional[Dict[str, str]] = None,
     annotate_threshold: float = 1.0,
@@ -4114,8 +4421,9 @@ def plot_cell_type_enrichment_in_niche_clusters(
 
     Each cell shows the cell type composition of one niche cluster divided by the composition of
     the background, in log2. 0 means the cell type is as abundant in this niche cluster as
-    expected by chance, 1 means twice as abundant and -1 half as abundant. Colors are centered at
+    expected from the background composition, 1 means twice as abundant and -1 half as abundant. Colors are centered at
     0 and only clearly enriched or depleted cells are annotated, to keep the figure readable.
+    All parameters after ``cell_type_order`` are keyword-only.
 
     Parameters
     ----------
@@ -4128,6 +4436,16 @@ def plot_cell_type_enrichment_in_niche_clusters(
     cell_type_order :
         Optional[List[str]], cell types to show, in the wanted order. Defaults to all cell types.
         The background always covers all cell types, so showing a subset does not change the values.
+        With merging, select only new group names; None follows mapping order.
+    cell_type_merge_dict :
+        Optional[Dict[str, List[str]]], new groups mapped to original cell types.
+        None preserves unmerged behavior. Merge foreground and background
+        abundances before calculating composition and log2 fold change. Unknown
+        members warn and are ignored; within-group repeats count once. Reject
+        overlapping groups, invalid/reserved names and collisions with unmapped
+        originals. Unmapped types remain hidden denominator inputs, preserving
+        cluster sizes; no ``others`` column is added. An explicit background
+        must contain all original foreground columns before merging.
     niche_cluster_order :
         Optional[List[str]], niche clusters to show, in the wanted order. Defaults to all niche clusters.
     niche_cluster_names :
@@ -4182,7 +4500,16 @@ def plot_cell_type_enrichment_in_niche_clusters(
 
     Returns
     -------
-    None or Tuple[plt.Figure, List[plt.Axes]]. The axes list is ``[ax_heatmap, ax_colorbar]``."""
+    None or Tuple[plt.Figure, List[plt.Axes]]
+        Figure and ``[ax_heatmap, ax_colorbar]``. When output is set, save the
+        transparent ``cell_type_enrichment_in_niche_clusters.pdf``, close the
+        figure and return None. Unusable inputs/groups warn and return None.
+
+    Raises
+    ------
+    ValueError
+        For invalid plot controls, merge mappings or incomplete merge backgrounds.
+    """
 
     if annotate_threshold < 0:
         raise ValueError("annotate_threshold must be a non-negative log2 fold change.")
@@ -4190,6 +4517,14 @@ def plot_cell_type_enrichment_in_niche_clusters(
         raise ValueError("vmin must be a log2 fold change below `center`.")
     if vmax is not None and vmax <= center:
         raise ValueError("vmax must be a log2 fold change above `center`.")
+
+    if cell_type_merge_dict is not None:
+        merged = _merge_cell_type_enrichment_plot_data(
+            cell_type_dis_df, background_dis_df, cell_type_merge_dict, cell_type_order,
+        )
+        if merged is None:
+            return None
+        cell_type_dis_df, background_dis_df, cell_type_order = merged
 
     enrichment = _cal_cell_type_enrichment(
         cell_type_dis_df=cell_type_dis_df,
@@ -4206,7 +4541,7 @@ def plot_cell_type_enrichment_in_niche_clusters(
     if finite_values.size == 0:
         warning("No finite log2 fold change found. Skip cell type enrichment visualization.")
         return None
-    # Niche clusters without any cell of a cell type have no finite log2; floor them at the lowest value.
+    # Use finite values for scale selection; absent types get the depleted color below.
     color_values = np.where(np.isfinite(log2_fold_change), log2_fold_change, finite_values.min())
 
     if vmin is None and vmax is None:
@@ -4219,6 +4554,8 @@ def plot_cell_type_enrichment_in_niche_clusters(
         vmax = float(color_values.max()) if vmax is None else vmax
     vmin, vmax = min(vmin, center - 1e-6), max(vmax, center + 1e-6)  # keep `center` inside the color range
     norm = mpl.colors.TwoSlopeNorm(vmin=vmin, vcenter=center, vmax=vmax)  # `center` gets the neutral color
+    # Absence is depletion, even when all finite enrichment values are positive.
+    color_values = np.where(np.isfinite(log2_fold_change), log2_fold_change, vmin)
 
     annot = np.array(
         [
@@ -4316,6 +4653,8 @@ def plot_cell_type_enrichment_in_niche_clusters(
     colorbar.set_label(cbar_label, fontsize=subtitle_fontsize)
     colorbar.ax.xaxis.set_label_position("top")
 
+    if figsize is None:
+        _fit_cell_type_enrichment_figure(fig)
     if output_file_path is not None:
         fig.savefig(f"{output_file_path}/cell_type_enrichment_in_niche_clusters.pdf", transparent=True)
         plt.close(fig)
@@ -4327,6 +4666,8 @@ def plot_cell_type_enrichment_in_niche_clusters(
 def plot_cell_type_enrichment_in_niche_clusters_from_anadata(
     ana_data: AnaData,
     cell_type_order: Optional[List[str]] = None,
+    *,
+    cell_type_merge_dict: Optional[Dict[str, List[str]]] = None,
     niche_cluster_order: Optional[List[str]] = None,
     niche_cluster_names: Optional[Dict[str, str]] = None,
     annotate_threshold: float = 1.0,
@@ -4348,12 +4689,22 @@ def plot_cell_type_enrichment_in_niche_clusters_from_anadata(
 ) -> Optional[Tuple[plt.Figure, List[plt.Axes]]]:
     """Plot the log2 cell type enrichment of each niche cluster against the dataset-wide background.
 
+    All parameters after ``cell_type_order`` are keyword-only.
+
     Parameters
     ----------
     ana_data :
         AnaData, the data for analysis.
     cell_type_order :
         Optional[List[str]], cell types to show, in the wanted order. Defaults to all cell types.
+        When merging, names refer to new groups and None follows mapping order.
+    cell_type_merge_dict :
+        Optional[Dict[str, List[str]]], new groups mapped to original types.
+        None preserves original types. Unknown members warn and are ignored;
+        duplicates within a group count once. Sum abundances before enrichment;
+        unmapped types remain hidden in denominators and cluster sizes. Invalid
+        mappings, overlaps, reserved names and unmapped-name collisions raise
+        ValueError. The exported distribution CSV retains original cell types.
     niche_cluster_order :
         Optional[List[str]], niche clusters to show, in the wanted order. Defaults to all niche
         clusters, ordered along the niche trajectory (NT score).
@@ -4397,7 +4748,17 @@ def plot_cell_type_enrichment_in_niche_clusters_from_anadata(
 
     Returns
     -------
-    None or Tuple[plt.Figure, List[plt.Axes]]."""
+    None or Tuple[plt.Figure, List[plt.Axes]]
+        Figure and ``[ax_heatmap, ax_colorbar]``. With ``options.output``, save
+        the transparent ``cell_type_enrichment_in_niche_clusters.pdf`` and the
+        original ``cell_type_dis_in_niche_clusters.csv``, close the figure and
+        return None. Missing/unusable inputs or groups warn and return None.
+
+    Raises
+    ------
+    ValueError
+        For ambiguous IDs, invalid coding/weights, merge mappings or plot controls.
+    """
 
     cell_type_dis_df = _cal_cell_type_dis_in_niche_clusters(ana_data=ana_data)
     if cell_type_dis_df is None:
@@ -4411,6 +4772,7 @@ def plot_cell_type_enrichment_in_niche_clusters_from_anadata(
     return plot_cell_type_enrichment_in_niche_clusters(
         cell_type_dis_df=cell_type_dis_df,
         cell_type_order=cell_type_order,
+        cell_type_merge_dict=cell_type_merge_dict,
         niche_cluster_order=niche_cluster_order,
         niche_cluster_names=niche_cluster_names,
         annotate_threshold=annotate_threshold,
@@ -4437,6 +4799,8 @@ def plot_cell_type_enrichment_in_niche_clusters_by_sample_from_anadata(
     ana_data: AnaData,
     dataset_background: bool = True,
     cell_type_order: Optional[List[str]] = None,
+    *,
+    cell_type_merge_dict: Optional[Dict[str, List[str]]] = None,
     niche_cluster_order: Optional[List[str]] = None,
     niche_cluster_names: Optional[Dict[str, str]] = None,
     annotate_threshold: float = 1.0,
@@ -4458,6 +4822,8 @@ def plot_cell_type_enrichment_in_niche_clusters_by_sample_from_anadata(
 ) -> Optional[List[Tuple[plt.Figure, List[plt.Axes]]]]:
     """Plot the log2 cell type enrichment of each niche cluster for each sample.
 
+    All parameters after ``cell_type_order`` are keyword-only.
+
     Parameters
     ----------
     ana_data :
@@ -4468,6 +4834,15 @@ def plot_cell_type_enrichment_in_niche_clusters_by_sample_from_anadata(
         composition instead.
     cell_type_order :
         Optional[List[str]], cell types to show, in the wanted order. Defaults to all cell types.
+        When merging, names refer to new groups and None follows mapping order.
+    cell_type_merge_dict :
+        Optional[Dict[str, List[str]]], new groups mapped to original types.
+        Apply the same mapping to each sample and its dataset/sample background
+        before normalization. Unknown members warn and are ignored; within-group
+        repeats count once. Unmapped types stay hidden in denominators and
+        cluster sizes, and sample-zero groups remain visible when positive in
+        the dataset background. Invalid/overlapping mappings or name collisions
+        raise ValueError. None preserves original types.
     niche_cluster_order :
         Optional[List[str]], niche clusters to show, in the wanted order. Defaults to all niche
         clusters, ordered along the niche trajectory (NT score).
@@ -4513,7 +4888,14 @@ def plot_cell_type_enrichment_in_niche_clusters_by_sample_from_anadata(
     Returns
     -------
     None or List[Tuple[plt.Figure, List[plt.Axes]]]. Figures are saved and closed, and None is
-    returned, when an output directory is set."""
+    returned, when an output directory is set. Each axes list is
+    ``[ax_heatmap, ax_colorbar]``; saved filenames include the sample name.
+
+    Raises
+    ------
+    ValueError
+        For ambiguous IDs, invalid coding/weights, merge mappings or plot controls.
+    """
 
     if "Sample" not in ana_data.meta_data_df.columns:
         warning("No `Sample` column found. Skip cell type enrichment in niche clusters visualization by sample.")
@@ -4543,6 +4925,7 @@ def plot_cell_type_enrichment_in_niche_clusters_by_sample_from_anadata(
             cell_type_dis_df=cell_type_dis_df,
             background_dis_df=background_dis_df,
             cell_type_order=cell_type_order,
+            cell_type_merge_dict=cell_type_merge_dict,
             niche_cluster_order=niche_cluster_order,
             niche_cluster_names=niche_cluster_names,
             annotate_threshold=annotate_threshold,
@@ -4574,6 +4957,158 @@ def plot_cell_type_enrichment_in_niche_clusters_by_sample_from_anadata(
             output.append((fig, axes))
 
     return None if ana_data.options.output is not None else output
+
+
+def plot_cell_type_enrichment_in_niche_clusters_from_scratch(
+    ana_data: AnaData,
+    cell_type_annotation_df: Optional[pd.DataFrame] = None,
+    niche_cluster_assign_df: Optional[pd.DataFrame] = None,
+    annotation_col: Optional[str] = "Cell_Type",
+    cell_type_order: Optional[List[str]] = None,
+    *,
+    cell_type_merge_dict: Optional[Dict[str, List[str]]] = None,
+    background_dis_df: Optional[pd.DataFrame] = None,
+    niche_cluster_order: Optional[List[str]] = None,
+    niche_cluster_names: Optional[Dict[str, str]] = None,
+    annotate_threshold: float = 1.0,
+    center: float = 0,
+    vmin: Optional[float] = None,
+    vmax: Optional[float] = None,
+    cmap: str = "RdBu_r",
+    title: str = "What each niche cluster is made of",
+    subtitle: Optional[str] = None,
+    cbar_name: str = "log2 enrichment vs background",
+    background_name: str = "annotated anchors",
+    show_cluster_size: bool = True,
+    title_fontsize: Optional[Union[float, str]] = None,
+    subtitle_fontsize: Optional[Union[float, str]] = None,
+    annot_fontsize: Optional[Union[float, str]] = None,
+    cell_size: Optional[float] = None,
+    linewidths: float = 1.0,
+    figsize: Optional[Tuple[float, float]] = None,
+) -> Optional[Tuple[plt.Figure, List[plt.Axes]]]:
+    """Plot enrichment from custom anchor annotations and cluster memberships.
+
+    Calculate cluster abundance as ``membership.T @ annotation_coding`` and
+    compare each cluster composition with the background composition in log2.
+    This is an abundance ratio, not a significance test. It uses anchor coding,
+    not neighborhood composition. NT scores, NN weights and coordinate files
+    are neither required nor read. All parameters after ``cell_type_order``
+    are keyword-only.
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData, source of metadata IDs, output settings and omitted inputs.
+    cell_type_annotation_df :
+        Optional[pd.DataFrame], categorical annotations or wide counts/fractions
+        indexed by observation ID. None warns and uses metadata cell labels or
+        stored spot coding with ``cell_type_codes``. With custom annotations,
+        use the intersection of metadata, annotation and assignment IDs in
+        metadata order. Extra IDs are ignored silently. Selected annotations
+        must be valid; duplicate/missing IDs and duplicate columns are rejected.
+    niche_cluster_assign_df :
+        Optional[pd.DataFrame], observation-by-cluster membership weights.
+        None uses ``ana_data.cell_level_niche_cluster_assign``. One-hot and
+        fractional non-negative finite weights are supported without further
+        normalization. Entirely missing/zero-weight rows are ignored;
+        partially missing, negative or invalid weights raise ValueError.
+    annotation_col :
+        Optional[str], categorical label column. Defaults to ``Cell_Type``.
+        None treats all columns as finite non-negative cell-type counts or
+        fractions with positive row totals. Wide values retain their original
+        units rather than being normalized. Ignored for stored annotations.
+    cell_type_order :
+        Optional[List[str]], cell types to display in exact order. Defaults to
+        annotation column order, or mapping order when merging. Hidden types
+        remain in composition denominators and cluster sizes.
+    cell_type_merge_dict :
+        Optional[Dict[str, List[str]]], new groups mapped to original annotation
+        types. Merge abundances in both foreground and background before
+        normalization. Unknown members warn and are ignored; repeats within a
+        group count once. Unmapped types stay hidden. Invalid mappings,
+        overlaps, reserved names and unmapped-name collisions raise ValueError.
+    background_dis_df :
+        Optional[pd.DataFrame], cluster-by-original-cell-type background
+        abundances. None uses all retained annotated anchors in the prepared
+        distribution, before display filtering. When merging, provide every
+        original foreground cell-type column; use original, not merged, names.
+    niche_cluster_order :
+        Optional[List[str]], displayed clusters in exact order. Defaults to
+        membership column order; no trajectory scores are loaded for ordering.
+    niche_cluster_names :
+        Optional[Dict[str, str]], descriptive aliases keyed by cluster name.
+    annotate_threshold :
+        float, annotate absolute log2 fold changes at or above this threshold.
+        Defaults to 1; 0 annotates every cell.
+    center :
+        float, neutral color-scale value. Defaults to 0 (background abundance).
+    vmin :
+        Optional[float], lower color limit below ``center``. Does not change
+        true annotations. When both limits are omitted, use symmetric limits
+        reaching the closer data extreme, as in the base function.
+    vmax :
+        Optional[float], upper color limit above ``center``.
+    cmap :
+        str, diverging colormap name. Defaults to ``RdBu_r``.
+    title :
+        str, figure title.
+    subtitle :
+        Optional[str], explanatory line; None describes background/threshold.
+    cbar_name :
+        str, colorbar label. Defaults to ``log2 enrichment vs background``.
+    background_name :
+        str, comparator label used in the default subtitle. Defaults to
+        ``annotated anchors``; change it when supplying another background.
+    show_cluster_size :
+        bool, append each cluster's fraction of total retained abundance to row
+        labels, including hidden cell types. Defaults to True.
+    title_fontsize :
+        Optional[float or str], title size; None follows matplotlib context.
+    subtitle_fontsize :
+        Optional[float or str], subtitle/colorbar size; None uses 80% of title size.
+    annot_fontsize :
+        Optional[float or str], in-cell annotation size; None uses subtitle size.
+    cell_size :
+        Optional[float], square heatmap cell edge length in inches. None follows
+        the active tick font size.
+    linewidths :
+        float, white cell-boundary width. Defaults to 1.
+    figsize :
+        Optional[Tuple[float, float]], figure size. None automatically fits cells,
+        labels and header; explicit sizes shrink cells to fit.
+
+    Returns
+    -------
+    None or Tuple[plt.Figure, List[plt.Axes]]
+        Figure and ``[ax_heatmap, ax_colorbar]``. With ``ana_data.options.output``,
+        save the transparent ``cell_type_enrichment_in_niche_clusters.pdf``,
+        close the figure and return None. Missing data, no common/assigned
+        anchors, unusable groups or no finite enrichment warn and return None.
+
+    Raises
+    ------
+    ValueError
+        For ambiguous IDs, invalid annotations/memberships, invalid merge
+        mappings, incomplete merge backgrounds or invalid plot controls.
+    """
+
+    distribution = _prepare_cell_type_enrichment_from_scratch(
+        ana_data, cell_type_annotation_df, niche_cluster_assign_df, annotation_col,
+    )
+    if distribution is None:
+        return None
+    return plot_cell_type_enrichment_in_niche_clusters(
+        cell_type_dis_df=distribution, background_dis_df=background_dis_df,
+        cell_type_order=cell_type_order, cell_type_merge_dict=cell_type_merge_dict,
+        niche_cluster_order=niche_cluster_order, niche_cluster_names=niche_cluster_names,
+        annotate_threshold=annotate_threshold, center=center, vmin=vmin, vmax=vmax,
+        cmap=cmap, title=title, subtitle=subtitle, cbar_name=cbar_name,
+        background_name=background_name, show_cluster_size=show_cluster_size,
+        title_fontsize=title_fontsize, subtitle_fontsize=subtitle_fontsize,
+        annot_fontsize=annot_fontsize, cell_size=cell_size, linewidths=linewidths,
+        figsize=figsize, output_file_path=ana_data.options.output,
+    )
 
 
 def plot_cell_type_with_niche_cluster(ana_data: AnaData) -> None:
