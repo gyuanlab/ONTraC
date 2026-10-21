@@ -226,13 +226,9 @@ def cal_cell_type_coding(
             meta_data_df.to_csv(Path(NN_dir).joinpath("meta_data.csv"), index=False)
 
         # generate cell type coding matrix
-        ct_coding_matrix = np.zeros(
-            shape=(meta_data_df.shape[0], meta_data_df["Cell_Type"].cat.categories.shape[0])
-        )  # N x #cell_type
-        ct_coding_matrix[np.arange(meta_data_df.shape[0]), meta_data_df.Cell_Type.cat.codes.values] = 1
-        ct_coding_df = pd.DataFrame(
-            data=ct_coding_matrix, columns=meta_data_df["Cell_Type"].cat.categories, index=meta_data_df[id_name]
-        )
+        ct_coding_df = pd.get_dummies(meta_data_df["Cell_Type"], dtype=float)
+        ct_coding_df.index = pd.Index(meta_data_df[id_name])
+        ct_coding_df.columns = meta_data_df["Cell_Type"].cat.categories
         # save cell type code
         save_cell_type_code(save_dir=NN_dir, cell_types=meta_data_df["Cell_Type"])
 

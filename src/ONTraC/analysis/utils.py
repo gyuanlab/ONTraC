@@ -314,16 +314,8 @@ def cal_niche_level_raw_cell_type_counts_from_anadata(ana_data: AnaData) -> pd.D
     if getattr(ana_data.options, "NN_dir", None) is None:
         raise AttributeError("NN_dir is not found in AnaData options.")
 
-    cell_type = ana_data.meta_data_df["Cell_Type"].cat.codes
-    cell_label_one_hot = np.zeros(
-        shape=(ana_data.meta_data_df.shape[0], len(ana_data.meta_data_df["Cell_Type"].cat.categories))
-    )
-    cell_label_one_hot[np.arange(ana_data.meta_data_df.shape[0]), cell_type] = 1  # N(#cells) x F(#cell_types)
-    cell_label_one_hot_df = pd.DataFrame(
-        data=cell_label_one_hot,
-        index=ana_data.meta_data_df.index,
-        columns=ana_data.meta_data_df["Cell_Type"].cat.categories,
-    )
+    cell_label_one_hot_df = pd.get_dummies(ana_data.meta_data_df["Cell_Type"], dtype=float)
+    cell_label_one_hot_df.columns = ana_data.meta_data_df["Cell_Type"].cat.categories
 
     sample_niche_ctc_df_list = []
     for sample in ana_data.meta_data_df["Sample"].unique():

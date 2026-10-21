@@ -3242,9 +3242,7 @@ def _cal_cell_type_dis_in_niche_clusters(
 
     t = pd.CategoricalDtype(categories=ana_data.cell_type_codes["Cell_Type"], ordered=True)
     cell_type = data_df["Cell_Type"].astype(t)
-    cell_type_one_hot = np.zeros(shape=(data_df.shape[0], ana_data.cell_type_codes.shape[0]))
-    known = np.asarray(cell_type.cat.codes) >= 0  # cell types absent from the codes are not counted
-    cell_type_one_hot[np.arange(data_df.shape[0])[known], np.asarray(cell_type.cat.codes)[known]] = 1
+    cell_type_one_hot = pd.get_dummies(cell_type, dtype=float).to_numpy()
     cell_type_dis = np.matmul(
         data_df[ana_data.cell_level_niche_cluster_assign.columns].T, cell_type_one_hot
     )  # n_clusters x n_cell_types
