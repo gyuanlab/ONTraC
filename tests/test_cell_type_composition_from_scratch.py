@@ -562,6 +562,60 @@ def _with_stored_data(data):
     )
 
 
+@pytest.mark.parametrize("mode", ["raw", "zscore"])
+def test_nn_only_heatmap_matches_explicit_composition_and_counts(nn_input, mode):
+    result = cell_type.plot_heatmap_cell_type_composition_along_NT_score_from_scratch(
+        nn_input.ana, nn_input.scores.iloc[::-1], nn_input.annotations.iloc[::-1],
+        cell_type_order=["C", "A"], heatmap_values=mode, grid_size=40,
+    )
+    expected = cell_type.plot_heatmap_cell_type_composition_along_NT_score(
+        nn_input.expected, nn_input.scores,
+        pd.DataFrame({"count": [2, 2, 2]}, index=["A", "B", "C"]),
+        cell_type_order=["C", "A"], heatmap_values=mode, grid_size=40,
+    )
+    assert len(result[1]) == 4
+    np.testing.assert_allclose(result[1][1].collections[0].get_array(), expected[1][1].collections[0].get_array())
+    np.testing.assert_allclose([patch.get_width() for patch in result[1][2].patches], [2, 2])
+    assert all("Coordinates" not in sample for sample in nn_input.ana.rel_params["Data"])
+
+
+def test_scratch_heatmap_custom_columns_and_wide_annotation_counts(nn_input, monkeypatch):
+    coding = pd.DataFrame(
+        [[1, 2], [3, 1], [0, 4], [1, 2], [2, 1], [4, 0]],
+        index=nn_input.scores.index, columns=["X", "Y"],
+    )
+    scores = nn_input.scores.rename(columns={"Niche_NTScore": "custom_score"})
+    captured = {}
+
+    def record_base(**kwargs):
+        captured.update(kwargs)
+        return "plot result"
+
+    monkeypatch.setattr(cell_type, "plot_heatmap_cell_type_composition_along_NT_score", record_base)
+    assert cell_type.plot_heatmap_cell_type_composition_along_NT_score_from_scratch(
+        nn_input.ana, scores, coding, ["Y", "X"], "custom_score", None,
+        heatmap_values="zscore", cmap="magma", vmin=-2, vmax=2, cbar_name="Dynamics",
+        renormalize_shown=True, palette=["red", "blue"], figsize=(12, 6), show_grid=True,
+        grid_size=35, bw_method=.4, eps=1e-10, category_name="Types", value_name="NT",
+        count_name="Custom counts", top_density_name="Custom total", top_color="blue",
+    ) == "plot result"
+    pd.testing.assert_frame_equal(captured["NT_score_df"], scores)
+    assert captured["cell_types_counts_df"]["count"].to_dict() == coding.sum().to_dict()
+    assert captured["cell_type_order"] == ["Y", "X"]
+    assert captured["value_col"] == "custom_score"
+    assert captured["heatmap_values"] == "zscore"
+    assert captured["renormalize_shown"] is True
+    assert captured["cmap"] == "magma"
+    assert (captured["vmin"], captured["vmax"], captured["cbar_name"]) == (-2, 2, "Dynamics")
+    assert (captured["category_name"], captured["value_name"]) == ("Types", "NT")
+    assert (captured["count_name"], captured["top_density_name"]) == ("Custom counts", "Custom total")
+    assert captured["palette"] == ["red", "blue"]
+    assert captured["figsize"] == (12, 6) and captured["show_grid"] is True
+    assert captured["grid_size"] == 35 and captured["bw_method"] == .4
+    assert captured["eps"] == 1e-10 and captured["top_color"] == "blue"
+
+
+@pytest.mark.parametrize("plot_family", ["violin", "kde", "hist", "heatmap"])
 @pytest.mark.parametrize("supplied_scores", [False, True])
 @pytest.mark.parametrize("supplied_annotations", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
@@ -611,7 +665,7 @@ def test_independent_fallbacks_align_filter_reverse_and_count(
     pd.testing.assert_frame_equal(captured["scores"], expected_scores)
     messages = capsys.readouterr().err
     assert messages.count("Using cell type composition from AnaData") == int(not supplied_annotations)
-    if plot_family == "violin":
+    if plot_family in {"violin", "heatmap"}:
         if supplied_annotations:
             expected_counts = original_annotations.loc[finite_ids, "Cell_Type"].value_counts().to_dict()
         elif spot:
@@ -628,6 +682,7 @@ def test_independent_fallbacks_align_filter_reverse_and_count(
     pd.testing.assert_frame_equal(nn_input.ana.NT_score, original_stored_scores)
 
 
+@pytest.mark.parametrize("plot_family", ["violin", "kde", "hist", "heatmap"])
 @pytest.mark.parametrize("spot", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_both_omitted_match_anadata_wrapper_rendering(nn_input, plot_family, spot, reverse, capsys):

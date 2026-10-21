@@ -1033,6 +1033,66 @@ def _calculate_cell_type_composition_density(
     return x_grid, density_all, composition_matrix
 
 
+def _cell_type_composition_heatmap_values(
+    composition_matrix: np.ndarray,
+    density_all: np.ndarray,
+    heatmap_values: str,
+    eps: float,
+) -> Tuple[str, np.ma.MaskedArray]:
+    """Transform smoothed composition into raw or row-wise z-score heatmap values.
+
+    Parameters
+    ----------
+    composition_matrix :
+        np.ndarray, precomputed composition fractions with cell types as rows
+        and the regular NT-score evaluation grid as columns.
+    density_all :
+        np.ndarray, total weighted KDE on the same grid. Columns with density
+        at or below ``eps`` are treated as unsupported, not as zero composition.
+    heatmap_values :
+        str, ``"raw"`` for unchanged fractions or ``"zscore"`` for within-type
+        standardization. ``"zcore"`` is accepted as an alias for ``"zscore"``.
+    eps :
+        float, positive finite tolerance for density support and zero variance.
+
+    Returns
+    -------
+    Tuple[str, np.ma.MaskedArray]
+        Canonical mode name and transformed values with unsupported/non-finite
+        entries masked. The input arrays are not modified.
+
+    Raises
+    ------
+    ValueError
+        If ``heatmap_values`` is not one of the supported modes.
+
+    Process logic
+    -------------
+    Mask non-finite entries and columns without total-density support. For
+    z-scores, subtract each row's mean over its unmasked grid values and divide
+    by its population standard deviation (``ddof=0``). Rows with standard
+    deviation at or below ``eps`` become zero while retaining their mask.
+    Thus z-scores measure relative change within a type, not absolute abundance
+    or statistical significance. Raw fractions retain hidden-type denominators
+    selected by the upstream KDE calculation.
+    """
+
+    if not isinstance(heatmap_values, str) or heatmap_values not in {"raw", "zscore", "zcore"}:
+        raise ValueError("`heatmap_values` must be 'raw', 'zscore', or 'zcore'.")
+    mode = "zscore" if heatmap_values == "zcore" else heatmap_values
+    unsupported = ~np.isfinite(density_all) | (density_all <= eps)
+    mask = ~np.isfinite(composition_matrix) | unsupported[None, :]
+    values = np.ma.array(composition_matrix, mask=mask, copy=True)
+    if mode == "zscore":
+        means = values.mean(axis=1).filled(0)
+        stds = values.std(axis=1, ddof=0).filled(0)
+        varying = stds > eps
+        standardized = (values.data - means[:, None]) / np.where(varying, stds, 1)[:, None]
+        standardized[~varying, :] = 0
+        values = np.ma.array(standardized, mask=mask)
+    return mode, values
+
+
 def _cell_type_composition_legend_layout(
     n_cell_types: int,
     base_figsize: Tuple[float, float],
@@ -1139,7 +1199,7 @@ def _calculate_cell_type_count_bar_values_from_anadata(
     cell_types: List[str],
     valid_index: Optional[pd.Index] = None,
 ) -> Optional[pd.DataFrame]:
-    """Calculate default right-panel violin count bars from AnaData.
+    """Calculate right-panel violin/heatmap anchor counts from AnaData.
 
     Parameters
     ----------
@@ -1156,7 +1216,7 @@ def _calculate_cell_type_count_bar_values_from_anadata(
     Optional[pd.DataFrame]
         A finite, non-negative ``count`` column indexed by ``cell_types``.
         Returns None when metadata or coding is unavailable or ambiguous;
-        callers then skip the violin plot rather than substitute density sums.
+        callers then skip the plot rather than substitute density sums.
 
     Process logic
     -------------
@@ -1797,6 +1857,526 @@ def plot_violin_cell_type_composition_along_NT_score_from_anadata(
         show_grid=show_grid,
         eps=eps,
         output_file_path=ana_data.options.output,
+    )
+
+
+def plot_heatmap_cell_type_composition_along_NT_score(
+    ct_composition_df: pd.DataFrame,
+    NT_score_df: pd.DataFrame,
+    cell_types_counts_df: pd.DataFrame,
+    value_col: str = "Niche_NTScore",
+    cell_type_order: Optional[List[str]] = None,
+    *,
+    heatmap_values: str = "raw",
+    renormalize_shown: bool = False,
+    cmap: Optional[Union[str, mpl.colors.Colormap]] = None,
+    vmin: Optional[float] = None,
+    vmax: Optional[float] = None,
+    cbar_name: Optional[str] = None,
+    palette: Optional[Union[List[str], Dict[str, str]]] = None,
+    category_name: str = "Cell Type",
+    value_name: str = "Niche-level NT score",
+    count_name: str = "Number of cells",
+    top_density_name: str = "All cells",
+    bw_method: Any = None,
+    grid_size: int = 400,
+    top_color: str = "0.3",
+    figsize: Optional[Tuple[float, float]] = None,
+    show_grid: bool = False,
+    eps: float = 1e-12,
+    output_file_path: Optional[Union[str, Path]] = None,
+) -> Optional[Tuple[plt.Figure, List[plt.Axes]]]:
+    """Plot KDE-smoothed composition as a heatmap with density and count panels.
+
+    Like the base violin function, this function trusts prevalidated tables;
+    cleaning and ID alignment belong in the AnaData/scratch wrappers. Heatmap
+    columns are an increasing, regular NT-score grid, not individual niches.
+
+    Parameters
+    ----------
+    ct_composition_df :
+        pd.DataFrame, finite, non-negative composition values indexed by
+        observation ID, with one column per cell type and no metadata columns.
+        Retain hidden types for full-composition denominators.
+    NT_score_df :
+        pd.DataFrame, finite numeric scores with the same ordered observation
+        index as ``ct_composition_df``.
+    cell_types_counts_df :
+        pd.DataFrame, finite non-negative ``count`` column indexed by all
+        composition cell types. Counts describe retained anchors, not summed
+        smoothed niche compositions.
+    value_col :
+        str, score column in ``NT_score_df``. Defaults to ``Niche_NTScore``.
+    cell_type_order :
+        Optional[List[str]], displayed subset in the requested order. Defaults
+        to positive-composition types sorted by ascending weighted mean NT
+        score, before any z-score transformation. Hidden types are not combined
+        into an ``others`` row.
+    heatmap_values :
+        str, ``"raw"`` (default) shows the same KDE-derived composition fractions
+        as violin widths. ``"zscore"`` standardizes each cell-type row over
+        supported NT-grid columns using its population SD (``ddof=0``).
+        ``"zcore"`` is an alias. Constant rows become zero; if all retained
+        scores are identical, every z-score row is zero. Unsupported columns
+        and non-finite entries are masked and excluded from row statistics.
+        Z-scores show within-type dynamics, not absolute abundance.
+    renormalize_shown :
+        bool, normalize KDE densities among shown types only when True.
+        Defaults to False, retaining all types in the denominator.
+    cmap :
+        Optional[str or matplotlib.colors.Colormap], heatmap colormap. Defaults
+        to ``viridis`` for raw values and ``RdBu_r`` for z-scores.
+    vmin :
+        Optional[float], lower color limit. Defaults to 0 for raw values or
+        minus the maximum absolute supported z-score (1 for all-zero
+        values). Does not change the underlying heatmap values.
+    vmax :
+        Optional[float], upper color limit. Defaults to 1 for raw values or the
+        maximum absolute supported z-score (1 for all-zero values).
+    cbar_name :
+        Optional[str], colorbar label. Defaults to ``Cell type composition`` or
+        ``Row-wise z-score`` according to ``heatmap_values``.
+    palette :
+        Optional[List[str] or Dict[str, str]], colors for count bars only.
+        List colors follow displayed order; dict keys are cell-type names.
+    category_name :
+        str, heatmap y-axis label. Defaults to ``Cell Type``.
+    value_name :
+        str, score-axis label. Defaults to ``Niche-level NT score``.
+    count_name :
+        str, count-panel x-axis label. Defaults to ``Number of cells``.
+    top_density_name :
+        str, aggregate-density y-axis label. Defaults to ``All cells``.
+    bw_method :
+        Any, bandwidth method passed to ``scipy.stats.gaussian_kde``.
+    grid_size :
+        int, number of regular KDE evaluation points, at least 2. Defaults to 400.
+    top_color :
+        str, aggregate-density color. Defaults to ``"0.3"``.
+    figsize :
+        Optional[Tuple[float, float]], figure size in inches. None automatically
+        sizes the figure according to the number of displayed cell types.
+    show_grid :
+        bool, show vertical guide grids on density and heatmap panels.
+    eps :
+        float, positive finite denominator offset. Also the total-density
+        support threshold and zero-SD tolerance. Defaults to 1e-12.
+    output_file_path :
+        Optional[Union[str, Path]], output directory. None returns the figure.
+
+    Returns
+    -------
+    None or Tuple[plt.Figure, List[plt.Axes]]
+        Figure and ``[ax_top, ax_heatmap, ax_bar, ax_colorbar]``. When an output
+        directory is supplied, save a transparent, tightly bounded PDF named
+        ``cell_type_composition_along_NT_score_heatmap_raw.pdf`` or
+        ``cell_type_composition_along_NT_score_heatmap_zscore.pdf``, close the
+        figure and return None. Also warns and returns None if no types remain
+        or more than 100 types would be displayed.
+
+    Raises
+    ------
+    ValueError
+        For unsupported modes, invalid grid size/epsilon or non-finite/unordered
+        color limits. Input-table validation is the caller's responsibility.
+    """
+
+    if not isinstance(heatmap_values, str) or heatmap_values not in {"raw", "zscore", "zcore"}:
+        raise ValueError("`heatmap_values` must be 'raw', 'zscore', or 'zcore'.")
+    if isinstance(grid_size, bool) or not isinstance(grid_size, (int, np.integer)) or grid_size < 2:
+        raise ValueError("`grid_size` must be an integer >= 2.")
+    if not isinstance(eps, (int, float, np.integer, np.floating)) or not np.isfinite(eps) or eps <= 0:
+        raise ValueError("`eps` must be a positive finite number.")
+
+    prepared = _prepare_cell_type_composition_plot_data(
+        ct_composition_df, NT_score_df, value_col=value_col,
+        cell_type_order=cell_type_order, default_order_by="mean_nt_score",
+        plot_name="cell type composition heatmap",
+    )
+    if prepared is None:
+        return None
+    data, all_cell_types, shown_cell_types = prepared
+    x_grid, density_all, composition_matrix = _calculate_cell_type_composition_density(
+        data_df=data, value_col=value_col, all_cell_types=all_cell_types,
+        shown_cell_types=shown_cell_types, bw_method=bw_method, grid_size=grid_size,
+        renormalize_shown=renormalize_shown, eps=eps,
+    )
+    mode, values = _cell_type_composition_heatmap_values(composition_matrix, density_all, heatmap_values, eps)
+    if mode == "zscore" and data[value_col].nunique() == 1:
+        # A zero score span has no dynamics; do not standardize fallback-tail roundoff.
+        values = np.ma.array(np.zeros_like(composition_matrix), mask=np.ma.getmaskarray(values))
+    if mode == "raw":
+        default_vmin, default_vmax = 0.0, 1.0
+        default_cmap, default_cbar_name = "viridis", "Cell type composition"
+    else:
+        supported_values = values.compressed()
+        max_abs = float(np.max(np.abs(supported_values))) if supported_values.size else 0.0
+        color_range = max_abs if max_abs > 0 else 1.0
+        default_vmin, default_vmax = -color_range, color_range
+        default_cmap, default_cbar_name = "RdBu_r", "Row-wise z-score"
+    try:
+        vmin = default_vmin if vmin is None else float(vmin)
+        vmax = default_vmax if vmax is None else float(vmax)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("`vmin` and `vmax` must be finite numbers with vmin < vmax.") from exc
+    if not np.isfinite(vmin) or not np.isfinite(vmax) or vmin >= vmax:
+        raise ValueError("`vmin` and `vmax` must be finite numbers with vmin < vmax.")
+    validated_palette = validate_cell_type_palette(cell_types=shown_cell_types, palette=palette)
+    n_categories = len(shown_cell_types)
+    if figsize is None:
+        figsize = (11, max(5, 0.42 * n_categories + 1.5))
+    fig = plt.figure(figsize=figsize, constrained_layout=True)
+    gs = GridSpec(
+        nrows=2, ncols=3, figure=fig, width_ratios=[5, 1.3, 0.16],
+        height_ratios=[1.2, max(3, n_categories * 0.45)], wspace=0.08, hspace=0.05,
+    )
+    ax_top = fig.add_subplot(gs[0, 0])
+    ax_heatmap = fig.add_subplot(gs[1, 0], sharex=ax_top)
+    ax_bar = fig.add_subplot(gs[1, 1], sharey=ax_heatmap)
+    ax_colorbar = fig.add_subplot(gs[1, 2])
+    ax_top.fill_between(x_grid, 0, density_all, color=top_color, alpha=0.2, linewidth=0)
+    ax_top.plot(x_grid, density_all, color=top_color, linewidth=1.5)
+    ax_top.set_ylabel(top_density_name)
+    ax_top.tick_params(axis="x", labelbottom=False)
+
+    step = x_grid[1] - x_grid[0]
+    x_edges = np.concatenate(([x_grid[0] - step / 2], x_grid + step / 2))
+    y_edges = np.arange(n_categories + 1) - 0.5
+    ax_heatmap.grid(False)
+    mesh = ax_heatmap.pcolormesh(
+        x_edges, y_edges, values, shading="flat", rasterized=True,
+        cmap=default_cmap if cmap is None else cmap, vmin=vmin, vmax=vmax,
+    )
+    ax_heatmap.set_xlim(x_edges[0], x_edges[-1])
+    ax_heatmap.set_ylim(n_categories - 0.5, -0.5)
+    ax_heatmap.set_yticks(np.arange(n_categories))
+    ax_heatmap.set_yticklabels(shown_cell_types)
+    ax_heatmap.set_xlabel(value_name)
+    ax_heatmap.set_ylabel(category_name)
+    for ax in (ax_top, ax_heatmap):
+        if show_grid:
+            ax.grid(axis="x", linestyle=":", color="0.7", linewidth=0.8)
+        else:
+            ax.grid(False)
+    ax_bar.barh(
+        np.arange(n_categories), cell_types_counts_df.loc[shown_cell_types, "count"].to_numpy(dtype=float),
+        color=[validated_palette[cell_type] for cell_type in shown_cell_types], height=0.6,
+    )
+    ax_bar.set_xlabel(count_name)
+    ax_bar.tick_params(axis="y", labelleft=False, left=False)
+    ax_bar.grid(False)
+    fig.colorbar(mesh, cax=ax_colorbar, label=default_cbar_name if cbar_name is None else cbar_name)
+    sns.despine(ax=ax_top)
+    sns.despine(ax=ax_heatmap)
+    sns.despine(ax=ax_bar, left=True)
+    if output_file_path is not None:
+        fig.savefig(
+            Path(output_file_path) / f"cell_type_composition_along_NT_score_heatmap_{mode}.pdf",
+            transparent=True, bbox_inches="tight",
+        )
+        plt.close(fig)
+        return None
+    return fig, [ax_top, ax_heatmap, ax_bar, ax_colorbar]
+
+
+def plot_heatmap_cell_type_composition_along_NT_score_from_anadata(
+    ana_data: AnaData,
+    cell_type_order: Optional[List[str]] = None,
+    *,
+    cell_type_merge_dict: Optional[Dict[str, List[str]]] = None,
+    heatmap_values: str = "raw",
+    renormalize_shown: bool = False,
+    cmap: Optional[Union[str, mpl.colors.Colormap]] = None,
+    vmin: Optional[float] = None,
+    vmax: Optional[float] = None,
+    cbar_name: Optional[str] = None,
+    palette: Optional[Union[List[str], Dict[str, str]]] = None,
+    category_name: str = "Cell Type",
+    value_name: str = "Niche-level NT score",
+    count_name: Optional[str] = None,
+    top_density_name: Optional[str] = None,
+    bw_method: Any = None,
+    grid_size: int = 400,
+    top_color: str = "0.3",
+    figsize: Optional[Tuple[float, float]] = None,
+    show_grid: bool = False,
+    eps: float = 1e-12,
+) -> Optional[Tuple[plt.Figure, List[plt.Axes]]]:
+    """Prepare AnaData composition, niche scores and anchor counts for a heatmap.
+
+    Clean and align inputs by observation ID before calling the plotting-only
+    base function. Exclude non-finite NT-score centers from every panel. Scores
+    are fixed to ``Niche_NTScore`` and reversed once when ``options.reverse``.
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData, source of ``raw_cell_type_composition``, ``cell_type_codes``,
+        ``NT_score``, metadata and output/reversal settings. All valid original
+        composition columns are loaded, including hidden denominator inputs.
+    cell_type_order :
+        Optional[List[str]], displayed subset in exact order. Defaults to
+        ascending composition-weighted mean NT score, computed before z-scoring.
+        With merging, names refer to new groups only. No ``others`` row is added.
+    cell_type_merge_dict :
+        Optional[Dict[str, List[str]]], new group names mapped to original types.
+        Sum member composition columns and count rows after cleaning. Unknown
+        members warn and are ignored, duplicates within a group count once,
+        and unusable groups are skipped. Unmapped originals remain hidden
+        denominator inputs. None preserves original cell types.
+    heatmap_values :
+        str, ``"raw"`` (default) shows violin-equivalent KDE composition;
+        ``"zscore"`` (alias ``"zcore"``) standardizes each cell type across
+        supported NT-grid columns using population SD (``ddof=0``). Constant
+        rows become zero, as do all rows if retained scores are identical.
+        Unsupported/non-finite values are masked and excluded from statistics.
+        These are smoothed grids, not individual niche values.
+    renormalize_shown :
+        bool, normalize among displayed types only. Defaults to False.
+    cmap :
+        Optional[str or matplotlib.colors.Colormap], heatmap colormap. Defaults
+        to ``viridis`` for raw values and ``RdBu_r`` for z-scores.
+    vmin :
+        Optional[float], lower color limit. Defaults to 0 for raw values or the
+        negative maximum absolute supported z-score (negative 1 if all zero).
+    vmax :
+        Optional[float], upper color limit. Defaults to 1 for raw values or the
+        maximum absolute supported z-score (1 if all zero).
+    cbar_name :
+        Optional[str], colorbar label. None uses ``Cell type composition`` or
+        ``Row-wise z-score`` according to mode.
+    palette :
+        Optional[List[str] or Dict[str, str]], count-bar colors only; not the
+        heatmap colormap. Merged palettes refer to new group names.
+    category_name :
+        str, heatmap y-axis label. Defaults to ``Cell Type``.
+    value_name :
+        str, score-axis label. Defaults to ``Niche-level NT score``.
+    count_name :
+        Optional[str], count-panel label. None infers ``Number of cells`` or
+        ``Number of spots`` from metadata. Counts use retained finite-score
+        anchors: metadata ``Cell_Type`` frequencies for cells, or sums of
+        ``cell_type_coding_df`` (``ct_coding.csv``) for spots.
+    top_density_name :
+        Optional[str], aggregate-density label. None infers ``All cells`` or
+        ``All spots`` from metadata.
+    bw_method :
+        Any, bandwidth method passed to ``scipy.stats.gaussian_kde``.
+    grid_size :
+        int, number of regular KDE evaluation points, at least 2. Defaults to 400.
+    top_color :
+        str, aggregate-density color. Defaults to ``"0.3"``.
+    figsize :
+        Optional[Tuple[float, float]], figure size in inches; None sizes by the
+        displayed type count.
+    show_grid :
+        bool, show vertical guide grids. Defaults to False.
+    eps :
+        float, positive finite denominator offset, total-density support
+        threshold and zero-SD tolerance. Defaults to 1e-12.
+
+    Returns
+    -------
+    None or Tuple[plt.Figure, List[plt.Axes]]
+        Figure and ``[ax_top, ax_heatmap, ax_bar, ax_colorbar]``. When
+        ``ana_data.options.output`` is set, save the transparent, tightly bounded
+        ``cell_type_composition_along_NT_score_heatmap_{raw|zscore}.pdf``, close
+        the figure and return None. Warn and return None for missing required
+        data/counts, no finite-score centers, no displayed types/groups, or more
+        than 100 displayed types.
+
+    Raises
+    ------
+    ValueError
+        For ambiguous IDs, malformed composition/coding or merge mappings,
+        overlapping groups, reserved/colliding group names or invalid plot controls.
+    """
+
+    prepared = _prepare_cell_type_composition_nt_score_data_from_anadata(ana_data)
+    if prepared is None:
+        return None
+    composition, scores = prepared
+    counts = _calculate_cell_type_count_bar_values_from_anadata(
+        ana_data, cell_types=composition.columns.tolist(), valid_index=scores.index,
+    )
+    if counts is None:
+        return None
+    if cell_type_merge_dict is not None:
+        merged = _merge_cell_type_composition_plot_data(
+            ct_composition_df=composition, NT_score_df=scores,
+            cell_type_merge_dict=cell_type_merge_dict, cell_types_counts_df=counts,
+            cell_type_order=cell_type_order,
+        )
+        if merged is None:
+            return None
+        composition, counts, cell_type_order = merged
+    default_top_name, default_count_name = _cell_type_composition_entity_labels(ana_data)
+    return plot_heatmap_cell_type_composition_along_NT_score(
+        ct_composition_df=composition, NT_score_df=scores, cell_types_counts_df=counts,
+        value_col="Niche_NTScore", cell_type_order=cell_type_order,
+        heatmap_values=heatmap_values, renormalize_shown=renormalize_shown,
+        cmap=cmap, vmin=vmin, vmax=vmax, cbar_name=cbar_name, palette=palette,
+        category_name=category_name, value_name=value_name,
+        count_name=default_count_name if count_name is None else count_name,
+        top_density_name=default_top_name if top_density_name is None else top_density_name,
+        bw_method=bw_method, grid_size=grid_size, top_color=top_color,
+        figsize=figsize, show_grid=show_grid, eps=eps, output_file_path=ana_data.options.output,
+    )
+
+
+def plot_heatmap_cell_type_composition_along_NT_score_from_scratch(
+    ana_data: AnaData,
+    NTScore_df: Optional[pd.DataFrame] = None,
+    cell_type_annotation_df: Optional[pd.DataFrame] = None,
+    cell_type_order: Optional[List[str]] = None,
+    value_col: str = "Niche_NTScore",
+    annotation_col: Optional[str] = "Cell_Type",
+    *,
+    heatmap_values: str = "raw",
+    renormalize_shown: bool = False,
+    cmap: Optional[Union[str, mpl.colors.Colormap]] = None,
+    vmin: Optional[float] = None,
+    vmax: Optional[float] = None,
+    cbar_name: Optional[str] = None,
+    palette: Optional[Union[List[str], Dict[str, str]]] = None,
+    category_name: str = "Cell Type",
+    value_name: str = "Niche-level NT score",
+    count_name: Optional[str] = None,
+    top_density_name: Optional[str] = None,
+    bw_method: Any = None,
+    grid_size: int = 400,
+    top_color: str = "0.3",
+    figsize: Optional[Tuple[float, float]] = None,
+    show_grid: bool = False,
+    eps: float = 1e-12,
+) -> Optional[Tuple[plt.Figure, List[plt.Axes]]]:
+    """Plot composition heatmaps from NN outputs and optional external annotations.
+
+    Score and annotation fallbacks are independent, just like the scratch
+    violin API. Custom recomputation requires original within-sample metadata
+    order for the saved NN weights, but never requires coordinate files.
+    All plot controls after ``annotation_col`` are keyword-only.
+
+    Parameters
+    ----------
+    ana_data :
+        AnaData initialized with NN outputs. Provides metadata, sample/weight
+        paths, reversal/output settings and stored data for omitted inputs.
+    NTScore_df :
+        Optional[pd.DataFrame], scores indexed by observation ID. None uses
+        ``ana_data.NT_score``. Extra IDs are ignored silently. Missing,
+        non-numeric, NaN and infinite scores exclude plotted centers only;
+        annotated observations remain available as neighbors.
+    cell_type_annotation_df :
+        Optional[pd.DataFrame], ID-indexed custom annotations covering all NN
+        observations; extra IDs are ignored silently. None warns and uses
+        stored composition/codes and resolution-specific counts instead.
+        Supplied scores and annotations require only NN outputs.
+    cell_type_order :
+        Optional[List[str]], displayed subset and order. Defaults to ascending
+        composition-weighted mean NT score before z-scoring. Hidden types stay
+        in denominators unless renormalized; no ``others`` row is added.
+    value_col :
+        str, column in supplied or stored scores. Defaults to ``Niche_NTScore``.
+    annotation_col :
+        Optional[str], categorical label column. Defaults to ``Cell_Type``.
+        If None, every column contains finite non-negative counts or fractions
+        for one type. Normalize rows before applying NN weights; sum original
+        coding values at retained anchors for count bars. Ignored when
+        annotations are omitted. Categorical counts are anchor frequencies.
+    heatmap_values :
+        str, ``"raw"`` (default) shows KDE-smoothed composition, not individual
+        niches. ``"zscore"`` (alias ``"zcore"``) standardizes each type across
+        supported grid columns using population SD (``ddof=0``). Constant rows
+        become zero, as do all rows if retained scores are identical.
+        Unsupported/non-finite entries are masked and omitted from statistics.
+        Z-scores show within-type dynamics, not absolute abundance.
+    renormalize_shown :
+        bool, normalize only displayed types. Defaults to False.
+    cmap :
+        Optional[str or matplotlib.colors.Colormap], heatmap colormap. Defaults
+        to ``viridis`` for raw values or ``RdBu_r`` for z-scores.
+    vmin :
+        Optional[float], lower color limit. Defaults to 0 for raw values or the
+        negative maximum absolute supported z-score (negative 1 if all zero).
+    vmax :
+        Optional[float], upper color limit. Defaults to 1 for raw values or the
+        maximum absolute supported z-score (1 if all zero).
+    cbar_name :
+        Optional[str], colorbar label. None uses ``Cell type composition`` or
+        ``Row-wise z-score`` according to mode.
+    palette :
+        Optional[List[str] or Dict[str, str]], custom count-bar colors only.
+        Use ``cmap`` to control heatmap colors.
+    category_name :
+        str, heatmap y-axis label. Defaults to ``Cell Type``.
+    value_name :
+        str, score-axis label. Defaults to ``Niche-level NT score``.
+    count_name :
+        Optional[str], count-panel label. None infers ``Number of cells`` or
+        ``Number of spots`` from metadata. Wide coding counts retain the units
+        of the supplied values.
+    top_density_name :
+        Optional[str], aggregate-density label. None infers ``All cells`` or
+        ``All spots`` from metadata.
+    bw_method :
+        Any, bandwidth method passed to ``scipy.stats.gaussian_kde``.
+    grid_size :
+        int, number of regular KDE evaluation points, at least 2. Defaults to 400.
+    top_color :
+        str, aggregate-density color. Defaults to ``"0.3"``.
+    figsize :
+        Optional[Tuple[float, float]], figure size in inches; None sizes by the
+        displayed type count.
+    show_grid :
+        bool, display vertical guide grids. Defaults to False.
+    eps :
+        float, positive finite denominator offset, total-density support
+        threshold and zero-SD tolerance. Defaults to 1e-12.
+
+    Returns
+    -------
+    None or Tuple[plt.Figure, List[plt.Axes]]
+        Figure and ``[ax_top, ax_heatmap, ax_bar, ax_colorbar]``. When
+        ``ana_data.options.output`` is set, save the transparent, tightly bounded
+        ``cell_type_composition_along_NT_score_heatmap_{raw|zscore}.pdf``, close
+        the figure and return None. Warn and return None for unavailable
+        fallback data/counts, no finite-score centers, no displayed types or
+        more than 100 displayed types.
+
+    Raises
+    ------
+    ValueError
+        For invalid/incomplete annotations, ambiguous IDs, invalid NN data or
+        invalid plot controls. Metadata must preserve original within-sample
+        NN row order because saved weight matrices contain no observation IDs.
+    OSError
+        If required NN weight files cannot be read.
+    """
+
+    prepared = _prepare_cell_type_composition_nt_score_data_from_scratch(
+        ana_data, NTScore_df, cell_type_annotation_df, value_col, annotation_col,
+    )
+    if prepared is None:
+        return None
+    composition, scores, counts = prepared
+    if counts is None:
+        counts = _calculate_cell_type_count_bar_values_from_anadata(
+            ana_data, cell_types=composition.columns.tolist(), valid_index=scores.index,
+        )
+        if counts is None:
+            return None
+    default_top_name, default_count_name = _cell_type_composition_entity_labels(ana_data)
+    return plot_heatmap_cell_type_composition_along_NT_score(
+        ct_composition_df=composition, NT_score_df=scores, cell_types_counts_df=counts,
+        value_col=value_col, cell_type_order=cell_type_order,
+        heatmap_values=heatmap_values, renormalize_shown=renormalize_shown,
+        cmap=cmap, vmin=vmin, vmax=vmax, cbar_name=cbar_name, palette=palette,
+        category_name=category_name, value_name=value_name,
+        count_name=default_count_name if count_name is None else count_name,
+        top_density_name=default_top_name if top_density_name is None else top_density_name,
+        bw_method=bw_method, grid_size=grid_size, top_color=top_color,
+        figsize=figsize, show_grid=show_grid, eps=eps, output_file_path=ana_data.options.output,
     )
 
 
