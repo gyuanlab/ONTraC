@@ -5,12 +5,14 @@
 Added:
 
 - `plot_cell_type_enrichment_in_niche_clusters` to show the log2 cell type enrichment of each niche cluster against a background composition, and its `_from_anadata` and `_by_sample_from_anadata` variants
+- `cell_type_merge_dict` in the base, AnaData and per-sample enrichment plots to sum original cell-type abundances in both foreground and background before calculating enrichment. Unmapped types remain hidden denominator inputs; `cell_type_order` selects merged group names
+- `plot_cell_type_enrichment_in_niche_clusters_from_scratch` for custom categorical annotations or wide cell-type counts/fractions and hard/soft cluster memberships. Align inputs by observation ID, silently ignore extra IDs and independently fall back to stored assignments or annotations. No NT scores, NN weights or coordinate files are required
 - `resolve_fontsize`, `text_width`, `text_height` and `select_and_order` helpers in `analysis.utils`, and `cal_nc_order_from_anadata` in `analysis.niche_cluster`
 - `AnaData.cell_type_coding_df` to load and cache cell-type coding with observation IDs and cell-type names
 - `cell_type_merge_dict` in the AnaData composition violin, KDE and histogram wrappers to combine original cell types into named groups, including anchor-cell/spot counts in the violin count panel. Unknown members warn and are ignored; invalid mappings, overlapping groups and conflicting names are rejected
 - `plot_violin_cell_type_composition_along_NT_score_from_scratch` and matching KDE/histogram APIs to rebuild composition from saved NN niche weights with supplied NT scores and custom categorical annotations or wide cell-type counts/fractions. Select score and annotation columns with `value_col` and `annotation_col`; custom recomputation uses sample-filtered metadata IDs and does not require coordinate files. Metadata must retain the original within-sample NN observation order
 - `cut` in the composition violin function and its AnaData/scratch wrappers. The default `cut=0` trims each type's outlines, fills and baseline to the NT-score range of retained observations with positive composition; positive values extend by that type's weighted KDE bandwidth. Exact endpoints and singleton/identical-score supports are handled without changing composition denominators or anchor counts
-- Regression tests for cell- and spot-level composition plots, input preparation, ordering, merged groups, scratch plotting, independent AnaData fallbacks, artist keyword arguments and saved outputs
+- Regression tests for cell- and spot-level composition plots, input preparation, ordering, merged groups, scratch plotting, independent AnaData fallbacks, artist keyword arguments and saved outputs; enrichment tests cover merged foreground/background abundances, custom inputs, sample backgrounds and figure layout
 
 Changed:
 
@@ -23,6 +25,7 @@ Changed:
 - Place `cell_type_merge_dict` immediately after `cell_type_order` in the three AnaData composition plot wrappers. Only `ana_data` and `cell_type_order` accept positional arguments; all remaining plot controls are keyword-only
 - The scratch APIs independently fall back to `ana_data.NT_score` when `NTScore_df=None` and warn before using stored composition when `cell_type_annotation_df=None`. Both parameters default to None. Align supplied data by observation ID, silently ignore extra IDs, and exclude invalid scores only as plotted centers while retaining annotated neighbors. Custom annotations must cover all NN observations; violin bars use retained-anchor counts, and stored-composition KDE/histogram plots do not require count data
 - Place `cut` immediately after `grid_size` in all three composition violin APIs, and `x_grid` immediately after `grid_size` in the private composition-density helper. Subsequent base-function/helper controls are keyword-only; AnaData/scratch wrapper positional arguments remain unchanged. Update docstrings and regression tests for parameter ordering, support boundaries, bandwidth extensions, filtering, merges, scratch reconstruction and transparent outputs
+- Place `cell_type_merge_dict` immediately after `cell_type_order` in the base, AnaData and per-sample enrichment APIs, with remaining plot controls keyword-only. Share merge validation with composition plotting and retain original cell-type columns in saved distribution tables
 
 Fixed:
 
@@ -31,6 +34,8 @@ Fixed:
 - Calculate violin count bars from metadata cell-type counts for cell-level data and coding-table sums for spot-level data, using only observations with valid NT scores
 - Preserve hidden cell types in composition denominators; KDE and histogram plots group them as gray `others` unless `renormalize_shown=True`
 - Skip unusable composition inputs with warnings and keep the analysis pipeline working when violin count data are unavailable
+- Preserve niche-cluster assignment names and align anchor annotations by ID when aggregating enrichment abundances; use stored cell-type coding for spot-level data instead of dominant labels
+- Keep absent merged groups at the depleted end of the enrichment color scale and automatically fit headers, tick labels and colorbars when only one or two groups are displayed
 
 ## [2.1.2] - 2026-July-27
 

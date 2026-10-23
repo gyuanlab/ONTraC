@@ -84,7 +84,7 @@ def test_cluster_counts_preserve_weights_and_ignore_unknown_labels(subset):
     expected = pd.DataFrame(
         [[0.25, 0.5 if subset else 1.25, 0], [0.75, 0.5 if subset else 0.75, 0]],
         index=["NC2", "NC1"],
-        columns=pd.Index(["B", "A", "unused"], name="Cell_Type"),
+        columns=["B", "A", "unused"],
         dtype=float,
     )
 
