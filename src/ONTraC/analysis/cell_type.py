@@ -3818,6 +3818,171 @@ def plot_cell_type_dis_across_niche_cluster_from_anadata(ana_data: AnaData) -> O
     )
 
 
+def _aligned_to_ids(table: pd.DataFrame, ids: pd.Index) -> pd.DataFrame:
+    """Restrict a table to the given IDs, skipping the realignment when it already matches.
+
+    Parameters
+    ----------
+    table :
+        pd.DataFrame, observation-ID-indexed table to align.
+    ids :
+        pd.Index, the IDs to align to, in the wanted order.
+
+    Returns
+    -------
+    pd.DataFrame
+        ``table.reindex(ids)``, or ``table`` itself when its index is already
+        exactly ``ids``. The result is read-only by contract, as it may be the
+        caller's own table rather than a copy.
+
+    Process logic
+    -------------
+    ``reindex`` copies the whole table even when it changes nothing, which on a
+    large dataset costs far more than comparing the two indices first. The
+    comparison is skipped outright when the lengths differ.
+    """
+
+    return table if len(table.index) == len(ids) and ids.equals(table.index) else table.reindex(ids)
+
+
+def _coerced_float_matrix(table: pd.DataFrame, name: str) -> np.ndarray:
+    """Return a table of abundances or weights as a float64 matrix.
+
+    Parameters
+    ----------
+    table :
+        pd.DataFrame, the numeric table to convert. Missing entries become
+        ``np.nan``; the caller decides whether those are tolerated.
+    name :
+        str, how the table is called in the error message.
+
+    Returns
+    -------
+    np.ndarray
+        Two-dimensional float64 array holding the table values in table order.
+
+    Raises
+    ------
+    ValueError
+        When any column holds complex numbers, which are not real abundances.
+
+    Process logic
+    -------------
+    Columns that are already numeric are handed to NumPy directly, because a
+    ``pd.to_numeric`` pass copies every column and fragments the block manager,
+    which then costs far more in the matrix product than the coercion itself.
+    Object or string columns still go through ``pd.to_numeric``, so unparsable
+    entries become ``np.nan`` and are rejected by the caller's finiteness check.
+    The input is never modified.
+    """
+
+    dtypes = list(table.dtypes)
+    if any(pd.api.types.is_complex_dtype(dtype) for dtype in dtypes):
+        raise ValueError(f"{name} must be finite non-negative real numbers.")
+    numeric = table if all(pd.api.types.is_numeric_dtype(dtype) for dtype in dtypes) \
+        else table.apply(pd.to_numeric, errors="coerce")
+    return numeric.to_numpy(dtype=float, na_value=np.nan)
+
+
+def _check_non_negative_abundances(values: np.ndarray, name: str) -> None:
+    """Reject non-finite or negative entries in a weight or abundance matrix.
+
+    Parameters
+    ----------
+    values :
+        np.ndarray, float matrix to validate.
+    name :
+        str, how the matrix is called in the error message.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ValueError
+        When any entry is missing, infinite or negative.
+    """
+
+    if values.size and not (values.min() >= 0 and np.isfinite(values.max())):
+        raise ValueError(f"{name} must be finite non-negative real numbers.")
+
+
+def _prepare_cluster_weights(
+    niche_cluster_assign_df: pd.DataFrame,
+    ids: pd.Index,
+) -> Tuple[pd.Index, np.ndarray]:
+    """Align membership weights to the given anchors and drop unassigned ones.
+
+    Parameters
+    ----------
+    niche_cluster_assign_df :
+        pd.DataFrame, observation-ID-indexed non-negative membership weights,
+        with one column per niche cluster.
+    ids :
+        pd.Index, the anchor IDs to align to, in the wanted order. IDs absent
+        from the weights are treated as unassigned and dropped.
+
+    Returns
+    -------
+    Tuple[pd.Index, np.ndarray]
+        The retained anchor IDs and their weights as a float64 matrix.
+
+    Raises
+    ------
+    ValueError
+        For non-finite, negative, complex or non-numeric weights on a retained anchor.
+
+    Process logic
+    -------------
+    Anchors missing from the weights, and anchors whose weights are missing in
+    every cluster, are unassigned and silently dropped; an anchor missing a
+    weight in only some clusters is invalid and raises. Zero-weight anchors are
+    kept here, so that the caller validates its own table against them before
+    dropping them. Inputs are never modified.
+    """
+
+    weights = _aligned_to_ids(niche_cluster_assign_df, ids)
+    assigned = ~weights.isna().all(axis=1).to_numpy()
+    values = _coerced_float_matrix(weights, "niche-cluster weights")
+    if not assigned.all():  # skip the copy when every anchor is assigned, as is usual
+        ids, values = ids[assigned], values[assigned]
+    _check_non_negative_abundances(values, "niche-cluster weights")
+    return ids, values
+
+
+def _cluster_abundance_frame(
+    values: np.ndarray,
+    niche_cluster_assign_df: pd.DataFrame,
+    columns: pd.Index,
+) -> pd.DataFrame:
+    """Wrap an aggregated cluster-by-cell-type matrix in a named DataFrame.
+
+    Parameters
+    ----------
+    values :
+        np.ndarray, the aggregated abundances (niche clusters x cell types).
+    niche_cluster_assign_df :
+        pd.DataFrame, the membership weights the cluster names come from.
+    columns :
+        pd.Index, the cell type names.
+
+    Returns
+    -------
+    pd.DataFrame
+        The abundances with original cluster and cell-type names.
+
+    Raises
+    ------
+    ValueError
+        When any aggregated abundance is not finite.
+    """
+
+    if not np.isfinite(values).all():
+        raise ValueError("Aggregated cell-type abundance must be finite.")
+    return pd.DataFrame(values, index=niche_cluster_assign_df.columns.copy(), columns=columns.copy())
+
+
 def _cell_type_distribution_from_assignments(
     niche_cluster_assign_df: pd.DataFrame,
     coding_df: pd.DataFrame,
@@ -3860,24 +4025,90 @@ def _cell_type_distribution_from_assignments(
         if not table.index.is_unique or table.index.hasnans or not table.columns.is_unique or table.columns.hasnans:
             raise ValueError(f"{name} must have unique, non-missing IDs and column names.")
     ids = coding_df.index[coding_df.index.isin(niche_cluster_assign_df.index)]
-    weights = niche_cluster_assign_df.reindex(ids)
-    weights = weights.loc[~weights.isna().all(axis=1)]
-    weights = weights.apply(pd.to_numeric, errors="coerce")
-    coding = coding_df.reindex(weights.index).apply(pd.to_numeric, errors="coerce")
-    for name, table in [("niche-cluster weights", weights), ("annotation coding", coding)]:
-        if any(pd.api.types.is_complex_dtype(dtype) for dtype in table.dtypes):
-            raise ValueError(f"{name} must be finite non-negative real numbers.")
-        values = table.to_numpy(dtype=float, na_value=np.nan)
-        if not np.isfinite(values).all() or (values < 0).any():
-            raise ValueError(f"{name} must be finite non-negative real numbers.")
-    weights = weights.loc[weights.sum(axis=1) > 0]
-    if weights.empty or coding.shape[1] == 0:
+    ids, weight_values = _prepare_cluster_weights(niche_cluster_assign_df, ids)
+    coding_values = _coerced_float_matrix(_aligned_to_ids(coding_df, ids), "annotation coding")
+    _check_non_negative_abundances(coding_values, "annotation coding")
+    assigned = weight_values.sum(axis=1) > 0
+    if not assigned.all():  # skip the copy when every anchor carries weight, as is usual
+        weight_values, coding_values = weight_values[assigned], coding_values[assigned]
+    if weight_values.shape[0] == 0 or weight_values.shape[1] == 0 or coding_values.shape[1] == 0:
         warning("No common assigned observations. Skip cell type enrichment visualization.")
         return None
-    values = weights.to_numpy(dtype=float).T @ coding.loc[weights.index].to_numpy(dtype=float)
-    if not np.isfinite(values).all():
-        raise ValueError("Aggregated cell-type abundance must be finite.")
-    return pd.DataFrame(values, index=weights.columns.copy(), columns=coding.columns.copy())
+    # Both operands stay C-contiguous this way, which keeps BLAS off its strided fallback path and
+    # is several times faster than the literal `weights.T @ coding` for the same sums.
+    values = (coding_values.T @ weight_values).T
+    return _cluster_abundance_frame(values, niche_cluster_assign_df, coding_df.columns)
+
+
+def _cell_type_distribution_from_labels(
+    niche_cluster_assign_df: pd.DataFrame,
+    labels: pd.Series,
+    cell_types: List[str],
+) -> Optional[pd.DataFrame]:
+    """Aggregate hard or soft cluster weights per categorical cell type label.
+
+    Parameters
+    ----------
+    niche_cluster_assign_df :
+        pd.DataFrame, observation-ID-indexed non-negative membership weights,
+        with one column per niche cluster. Entirely missing or zero-weight rows
+        are unassigned and ignored. Partially missing/invalid weights raise.
+    labels :
+        pd.Series, categorical cell type label per anchor ID. IDs absent from
+        the weights are unassigned and dropped, so the caller need not align them.
+    cell_types :
+        List[str], the cell types to count, in the wanted column order. Labels
+        outside this list, and missing labels, count towards no cell type.
+
+    Returns
+    -------
+    None or pd.DataFrame
+        One-hot-equivalent ``membership.T @ coding`` with original cluster names
+        and ``cell_types`` as columns. Warn and return None when no assigned
+        anchor or no cell type remains.
+
+    Raises
+    ------
+    ValueError
+        For ambiguous IDs/columns or non-finite, negative or non-numeric weights.
+
+    Process logic
+    -------------
+    This is the categorical equivalent of ``_cell_type_distribution_from_assignments``
+    and returns the same abundances, but one ``np.bincount`` per niche cluster
+    replaces the anchors-by-cell-types one-hot matrix and its matrix product.
+    That drops the cost from O(anchors x clusters x cell types) to
+    O(anchors x clusters) and never materializes the one-hot matrix, which on a
+    large dataset with many cell types is the single largest allocation.
+    Weights are not normalized, so each anchor contributes its membership to
+    its own label only. Inputs are never modified.
+    """
+
+    if not isinstance(niche_cluster_assign_df, pd.DataFrame):
+        raise ValueError("niche-cluster assignments must be a DataFrame.")
+    if not niche_cluster_assign_df.index.is_unique or niche_cluster_assign_df.index.hasnans \
+            or not niche_cluster_assign_df.columns.is_unique or niche_cluster_assign_df.columns.hasnans:
+        raise ValueError("niche-cluster assignments must have unique, non-missing IDs and column names.")
+    columns = pd.Index(cell_types)
+    if not columns.is_unique or columns.hasnans:
+        raise ValueError("annotation coding must have unique, non-missing IDs and column names.")
+
+    ids, weight_values = _prepare_cluster_weights(niche_cluster_assign_df, labels.index)
+    codes = pd.Categorical(labels.reindex(ids), categories=cell_types).codes.astype(np.intp, copy=False)
+    assigned = weight_values.sum(axis=1) > 0
+    if not assigned.all():  # skip the copy when every anchor carries weight, as is usual
+        codes, weight_values = codes[assigned], weight_values[assigned]
+    if weight_values.shape[0] == 0 or weight_values.shape[1] == 0 or len(columns) == 0:
+        warning("No common assigned observations. Skip cell type enrichment visualization.")
+        return None
+
+    known = codes >= 0  # a label outside `cell_types` is an all-zero one-hot row, contributing nothing
+    if not known.all():
+        codes, weight_values = codes[known], weight_values[known]
+    values = np.empty((weight_values.shape[1], len(columns)))
+    for cluster in range(values.shape[0]):
+        values[cluster] = np.bincount(codes, weights=weight_values[:, cluster], minlength=len(columns))
+    return _cluster_abundance_frame(values, niche_cluster_assign_df, columns)
 
 
 def _cal_cell_type_dis_in_niche_clusters(
@@ -3933,15 +4164,20 @@ def _cal_cell_type_dis_in_niche_clusters(
     metadata = ana_data.meta_data_df
     if not metadata.index.is_unique or metadata.index.hasnans:
         raise ValueError("Metadata observation IDs must be unique and non-missing.")
-    data_df = metadata.loc[metadata.index.isin(assignments.index)]
+    # Select IDs rather than rows: only the index and `Cell_Type` are used, so copying every
+    # metadata column is wasted work on a large dataset.
+    if metadata.index.equals(assignments.index):
+        selected = metadata.index
+    else:
+        selected = metadata.index[metadata.index.isin(assignments.index)]
     if cell_ids is not None:
-        data_df = data_df.loc[data_df.index.isin(cell_ids)]
-    if data_df.shape[0] == 0:
+        selected = selected[selected.isin(cell_ids)]
+    if len(selected) == 0:
         warning("No cell found.")
         return None
 
     cell_types = ana_data.cell_type_codes["Cell_Type"].tolist()
-    if data_df.index.name == "Spot_ID" or "Cell_Type" not in data_df.columns:
+    if metadata.index.name == "Spot_ID" or "Cell_Type" not in metadata.columns:
         try:
             coding = getattr(ana_data, "cell_type_coding_df", None)
         except OSError:
@@ -3954,13 +4190,10 @@ def _cal_cell_type_dis_in_niche_clusters(
             raise ValueError(f"Cell type coding is missing columns: {missing}.")
         if not coding.index.is_unique or not coding.columns.is_unique:
             raise ValueError("Cell type coding IDs and column names must be unique.")
-        coding = coding.reindex(index=data_df.index, columns=cell_types)
-    else:
-        labels = pd.Categorical(data_df["Cell_Type"], categories=cell_types)
-        coding = pd.get_dummies(labels, dtype=float)
-        coding.index = data_df.index
-        coding.columns = pd.Index(cell_types)
-    return _cell_type_distribution_from_assignments(assignments, coding)
+        coding = coding.reindex(index=selected, columns=cell_types)
+        return _cell_type_distribution_from_assignments(assignments, coding)
+    labels = metadata["Cell_Type"] if len(selected) == len(metadata) else metadata["Cell_Type"].reindex(selected)
+    return _cell_type_distribution_from_labels(assignments, labels, cell_types)
 
 
 def _prepare_cell_type_enrichment_from_scratch(
@@ -4258,14 +4491,14 @@ def _fit_cell_type_enrichment_figure(fig: plt.Figure) -> None:
 
     Process logic
     -------------
-    Draw once to measure real font extents rather than estimated glyph widths.
+    Measure real font extents rather than estimated glyph widths, through the
+    renderer ``get_tightbbox`` obtains itself; no separate full draw is needed.
     Add only missing outside margins and translate the axes in physical inches,
     retaining square heatmap cells and font sizes. This handles long headers
     and colorbars wider than a one-/two-column merged heatmap. Explicit caller
     figure sizes do not use this adjustment.
     """
 
-    fig.canvas.draw()
     labels = [label for ax in fig.axes for label in (ax.xaxis.label, ax.yaxis.label) if label.get_text()]
     # Matplotlib's layout-only axis bounds can omit the full horizontal label width.
     bounds = fig.get_tightbbox(bbox_extra_artists=fig.get_default_bbox_extra_artists() + labels)
@@ -4280,6 +4513,34 @@ def _fit_cell_type_enrichment_figure(fig: plt.Figure) -> None:
     for ax, (x, y, w, h) in zip(fig.axes, positions):
         ax.set_position([(x * width + left) / new_width, (y * height + bottom) / new_height,
                          w * width / new_width, h * height / new_height])
+
+
+def _relative_luminance(colors: np.ndarray) -> np.ndarray:
+    """Calculate the W3C relative luminance of each of a sequence of colors.
+
+    Parameters
+    ----------
+    colors :
+        np.ndarray, RGB(A) colors as an (n, 3) or (n, 4) array, e.g. the face
+        colors of a heatmap mesh.
+
+    Returns
+    -------
+    np.ndarray
+        One luminance in [0, 1] per color, in input order.
+
+    Process logic
+    -------------
+    This is the W3C formula that seaborn applies when it decides whether a
+    heatmap cell needs dark or light text. It is reimplemented here, rather
+    than imported from ``seaborn.utils``, because that helper is not part of
+    seaborn's public API and seaborn is an unpinned optional dependency, so
+    importing it would risk breaking this whole module on a seaborn update.
+    """
+
+    rgb = mpl.colors.to_rgba_array(colors)[:, :3]
+    rgb = np.where(rgb <= .03928, rgb / 12.92, ((rgb + .055) / 1.055) ** 2.4)
+    return rgb.dot([.2126, .7152, .0722])
 
 
 def _cell_type_enrichment_layout(
@@ -4604,15 +4865,24 @@ def plot_cell_type_enrichment_in_niche_clusters(
         ax=ax,
         cmap=cmap,
         norm=norm,
-        annot=annot,
-        fmt="",
-        annot_kws={"fontsize": annot_fontsize},
+        annot=False,
         linewidths=linewidths,
         linecolor="white",
         square=True,
         cbar_ax=ax_cbar,
         cbar_kws={"orientation": "horizontal"},
     )
+    # Seaborn adds one Text per cell, labelled or not, and every layout pass measures each of them.
+    # Add only the labels that are shown (|log2| >= annotate_threshold, or -inf for absent types).
+    # They sit inside the heatmap axes, so tight-bbox passes need not measure them.
+    mesh = ax.collections[0]
+    mesh.update_scalarmappable()
+    luminance = _relative_luminance(mesh.get_facecolors())
+    n_columns = annot.shape[1]
+    for row, column in zip(*np.nonzero(annot != "")):
+        ax.text(column + .5, row + .5, annot[row, column],
+                color=".15" if luminance[row * n_columns + column] > .408 else "w",
+                ha="center", va="center", fontsize=annot_fontsize).set_in_layout(False)
     ax.set_xlabel("")
     ax.set_ylabel("")
     ax.tick_params(axis="both", left=False, bottom=False)
@@ -4911,11 +5181,15 @@ def plot_cell_type_enrichment_in_niche_clusters_by_sample_from_anadata(
         niche_cluster_order = cal_nc_order_from_anadata(ana_data=ana_data)
 
     output = []
-    for sample in ana_data.meta_data_df["Sample"].unique():
+    # Group the IDs once: selecting rows per sample copied the whole metadata on every iteration.
+    samples = ana_data.meta_data_df["Sample"]
+    sample_ids = samples.index.groupby(samples)
+    no_ids = samples.index[:0]  # a missing sample label matches no cell, as a row comparison did
+    for sample in samples.unique():
 
         cell_type_dis_df = _cal_cell_type_dis_in_niche_clusters(
             ana_data=ana_data,
-            cell_ids=ana_data.meta_data_df[ana_data.meta_data_df["Sample"] == sample].index,
+            cell_ids=sample_ids.get(sample, no_ids),
         )
         if cell_type_dis_df is None:
             warning(f"Skip cell type enrichment in niche clusters visualization for sample {sample}.")
