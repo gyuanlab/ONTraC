@@ -67,6 +67,51 @@ def _columns(result):
     return [tick.get_text() for tick in result[1][0].get_xticklabels()]
 
 
+@pytest.mark.parametrize("order, warned_empty", [
+    (None, ["Empty_1", "Empty_2"]),
+    (["Shown"], []),
+    (["Shown", "Empty_1"], ["Empty_1"]),
+    ([], []),
+])
+def test_empty_cluster_warning_respects_requested_clusters(order, warned_empty, capsys):
+    distribution = pd.DataFrame(
+        [[9, 1], [0, 0], [1, 19], [0, 0]],
+        index=["Shown", "Empty_1", "Hidden", "Empty_2"], columns=["A", "B"],
+    )
+    cell_type._cal_cell_type_enrichment(distribution, niche_cluster_order=order)
+    empty_warnings = [line for line in capsys.readouterr().err.splitlines() if "Empty niche cluster(s)" in line]
+    assert len(empty_warnings) == bool(warned_empty)
+    if warned_empty:
+        assert f"detected: {warned_empty}. They are dropped." in empty_warnings[0]
+
+
+@pytest.mark.parametrize("custom_background", [False, True])
+def test_hidden_empty_clusters_preserve_enrichment_background_and_fractions(custom_background, capsys):
+    distribution = pd.DataFrame(
+        [[9, 1], [0, 0], [1, 19]],
+        index=["Shown", "Empty", "Hidden"], columns=["A", "B"],
+    )
+    original = distribution.copy(deep=True)
+    background = distribution.mul([2, 3], axis=1) if custom_background else None
+    actual, fractions = cell_type._cal_cell_type_enrichment(
+        distribution, background, niche_cluster_order=["Shown"],
+    )
+    assert capsys.readouterr().err == ""
+    bg = distribution if background is None else background
+    expected = np.log2(distribution.loc[["Shown"]].div(10).div(bg.sum() / bg.to_numpy().sum(), axis=1))
+    pd.testing.assert_frame_equal(actual, expected)
+    pd.testing.assert_series_equal(fractions, distribution.sum(axis=1) / 30)
+    pd.testing.assert_frame_equal(distribution, original)
+
+
+@pytest.mark.parametrize("wrapper", [ANADATA, SCRATCH, SAMPLES])
+def test_enrichment_wrappers_ignore_unselected_empty_clusters(ana, wrapper, capsys):
+    ana.cell_level_niche_cluster_assign["Unselected_empty"] = 0.0
+    result = wrapper(ana, niche_cluster_order=["NicheCluster_1", "NicheCluster_0"])
+    assert result is not None
+    assert "Empty niche cluster(s)" not in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("custom_background", [False, True])
 def test_merge_sums_abundances_before_ratios_preserving_hidden_denominators(distribution, custom_background):
     background = distribution.mul([2, 1, 3, 4], axis=1) if custom_background else None

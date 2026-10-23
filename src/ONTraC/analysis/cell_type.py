@@ -4355,6 +4355,7 @@ def _cal_cell_type_enrichment(
         Optional[List[str]], cell types to keep, in the wanted order. Defaults to all cell types.
     niche_cluster_order :
         Optional[List[str]], niche clusters to keep, in the wanted order. Defaults to all niche clusters.
+        Empty clusters outside this selection are dropped silently.
 
     Returns
     -------
@@ -4380,7 +4381,11 @@ def _cal_cell_type_enrichment(
 
     cluster_size = data_df.sum(axis=1)
     if (cluster_size <= 0).any():
-        warning(f"Empty niche cluster(s) detected: {list(cluster_size[cluster_size <= 0].index)}. They are dropped.")
+        empty_clusters = cluster_size[cluster_size <= 0].index
+        if niche_cluster_order is not None:
+            empty_clusters = empty_clusters[empty_clusters.isin(niche_cluster_order)]
+        if len(empty_clusters) > 0:
+            warning(f"Empty niche cluster(s) detected: {list(empty_clusters)}. They are dropped.")
         data_df = data_df.loc[cluster_size > 0]
     if data_df.shape[0] == 0:
         warning("No niche cluster left. Skip cell type enrichment visualization.")

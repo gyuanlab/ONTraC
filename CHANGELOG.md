@@ -32,6 +32,7 @@ Changed:
 
 Fixed:
 
+- Respect `niche_cluster_order` when warning about empty niche clusters in enrichment plots. Drop unselected empty clusters silently while retaining warnings for requested empty clusters, the full enrichment background and cluster-size fractions
 - handle None output path in `plot_niche_cluster_connectivity_bysample_from_anadata`
 - Align composition and NT-score tables by observation ID and exclude missing, non-numeric and infinite NT scores before plotting or calculating count bars
 - Calculate violin count bars from metadata cell-type counts for cell-level data and coding-table sums for spot-level data, using only observations with valid NT scores
