@@ -3,4 +3,4 @@
 Version format: ``major.minor.patch.devX+functions/branch.YYYYMMDD.X``.
 """
 
-__version__ = "2.0.9.post1"
+__version__ = "2.0.10"

@@ -10,7 +10,7 @@ counts_path <- args[1]
 num_cell_type <- as.numeric(args[2])
 save_directory <- args[3]
 spot_x_ct_name <- args[4]
-ct_x_gene_name <- args[5]
+ct_x_gene_name <- if (length(args) >= 5) args[5] else NULL
 
 counts_df <- read.csv(counts_path, row.names = 1, header = TRUE)
 counts_df[is.na(counts_df)] <- 0
