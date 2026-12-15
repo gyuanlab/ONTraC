@@ -112,9 +112,17 @@ def get_meta_data_file(NN_dir: Union[str, Path]) -> Union[str, Path]:
     if not os.path.isfile(meta_data_file):
         meta_data_file = f"{NN_dir}/meta_data.csv"
     if not os.path.isfile(meta_data_file):
+        # A missing meta data file almost always means the NN_dir path is wrong (e.g. a typo or a
+        # different run suffix), not that the user forgot to copy it, so say that first.
+        if not os.path.isdir(NN_dir):
+            reason = f"The niche network directory ({NN_dir}) does not exist."
+        elif not os.listdir(NN_dir):
+            reason = f"The niche network directory ({NN_dir}) is empty."
+        else:
+            reason = f"Neither meta_data.csv.gz nor meta_data.csv was found in the niche network directory ({NN_dir})."
         raise ValueError(
-            "meta_data.csv is required for preprocessing. Copy input meta_data.csv "
-            "to NN_dir and retry."
+            f"{reason} Please check that --NN-dir points to the output directory of ONTraC_NN, "
+            "and that ONTraC_NN finished successfully."
         )
     return Path(meta_data_file)
 

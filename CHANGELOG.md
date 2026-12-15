@@ -13,6 +13,9 @@ Added:
 - `plot_violin_cell_type_composition_along_NT_score_from_scratch` and matching KDE/histogram APIs to rebuild composition from saved NN niche weights with supplied NT scores and custom categorical annotations or wide cell-type counts/fractions. Select score and annotation columns with `value_col` and `annotation_col`; custom recomputation uses sample-filtered metadata IDs and does not require coordinate files. Metadata must retain the original within-sample NN observation order
 - `cut` in the composition violin function and its AnaData/scratch wrappers. The default `cut=0` trims each type's outlines, fills and baseline to the NT-score range of retained observations with positive composition; positive values extend by that type's weighted KDE bandwidth. Exact endpoints and singleton/identical-score supports are handled without changing composition denominators or anchor counts
 - Regression tests for cell- and spot-level composition plots, input preparation, ordering, merged groups, scratch plotting, independent AnaData fallbacks, artist keyword arguments and saved outputs; enrichment tests cover merged foreground/background abundances, custom inputs, sample backgrounds and figure layout
+- Run manifests: `ONTraC_NN`, `ONTraC_GNN` and `ONTraC_NT` (and the combined commands) write `ontrac_<step>_manifest.yaml` into their output directory, recording the ONTraC version, command, parameters, upstream directories with their run ids, and every file the step wrote with its size. The status is `running` until the step ends as `completed` or `failed`
+- `ONTraC_GNN`, `ONTraC_GT` and `ONTraC_NT` check `--NN-dir`/`--GNN-dir` before starting: the run must have completed, its outputs must be unchanged and every needed file must be present. Version differences and a GNN directory trained on another NN run are warnings; directories from older ONTraC without a manifest only get a file-existence check
+- The step functions `gnn` and `niche_trajectory_construct` run the same check when called directly from Python and raise `StepDirError` (a `ValueError` subclass) before creating any output
 
 Changed:
 
@@ -40,6 +43,7 @@ Fixed:
 - Skip unusable composition inputs with warnings and keep the analysis pipeline working when violin count data are unavailable
 - Preserve niche-cluster assignment names and align anchor annotations by ID when aggregating enrichment abundances; use stored cell-type coding for spot-level data instead of dominant labels
 - Keep absent merged groups at the depleted end of the enrichment color scale and automatically fit headers, tick labels and colorbars when only one or two groups are displayed
+- A mistyped required input directory (`--NN-dir`, `--GNN-dir`, `--NT-dir`) is rejected instead of being created as an empty directory, and a missing meta data file now names the likely wrong `--NN-dir`
 
 ## [2.1.2] - 2026-July-27
 

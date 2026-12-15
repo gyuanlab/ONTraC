@@ -8,6 +8,7 @@ import numpy as np
 
 from ..GNN import evaluate, predict, save_graph_pooling_results, set_seed, train
 from ..log import *
+from ..manifest import records_run
 from ..model import GNN
 from ..niche_net import construct_niche_network, ct_coding_adjust, gen_samples_yaml
 from ..niche_trajectory import NTScore_table, get_niche_NTScore, niche_to_cell_NTScore
@@ -36,6 +37,7 @@ def load_parameters(opt_validate_func: Callable, prepare_optparser_func: Callabl
     return options
 
 
+@records_run("NN", "NN_dir")
 def niche_network_construct(options: Values) -> None:
     """Niche network construct process.
 
@@ -97,6 +99,7 @@ def niche_network_construct(options: Values) -> None:
     info("------------ Niche network construct end ------------ ")
 
 
+@records_run("GNN", "GNN_dir", input_options=("NN_dir",))
 def gnn(options: Values) -> None:
     """GNN training and prediction process.
 
@@ -162,6 +165,7 @@ def gnn(options: Values) -> None:
     info("--------------------- GNN end ---------------------- ")
 
 
+@records_run("NT", "NT_dir", input_options=("NN_dir", "GNN_dir"))
 def niche_trajectory_construct(options: Values) -> None:
     """Pseudotime calculateion process.
 
