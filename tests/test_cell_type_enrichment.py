@@ -12,6 +12,8 @@ mpl = pytest.importorskip("matplotlib")
 mpl.use("Agg")
 plt = pytest.importorskip("matplotlib.pyplot")
 pytest.importorskip("seaborn")
+# seaborn's own contrast helper, used here to check our copy of its rule still agrees with it.
+relative_luminance = pytest.importorskip("seaborn.utils").relative_luminance
 
 from ONTraC.analysis import cell_type
 
@@ -63,6 +65,51 @@ def _values(result):
 
 def _columns(result):
     return [tick.get_text() for tick in result[1][0].get_xticklabels()]
+
+
+@pytest.mark.parametrize("order, warned_empty", [
+    (None, ["Empty_1", "Empty_2"]),
+    (["Shown"], []),
+    (["Shown", "Empty_1"], ["Empty_1"]),
+    ([], []),
+])
+def test_empty_cluster_warning_respects_requested_clusters(order, warned_empty, capsys):
+    distribution = pd.DataFrame(
+        [[9, 1], [0, 0], [1, 19], [0, 0]],
+        index=["Shown", "Empty_1", "Hidden", "Empty_2"], columns=["A", "B"],
+    )
+    cell_type._cal_cell_type_enrichment(distribution, niche_cluster_order=order)
+    empty_warnings = [line for line in capsys.readouterr().err.splitlines() if "Empty niche cluster(s)" in line]
+    assert len(empty_warnings) == bool(warned_empty)
+    if warned_empty:
+        assert f"detected: {warned_empty}. They are dropped." in empty_warnings[0]
+
+
+@pytest.mark.parametrize("custom_background", [False, True])
+def test_hidden_empty_clusters_preserve_enrichment_background_and_fractions(custom_background, capsys):
+    distribution = pd.DataFrame(
+        [[9, 1], [0, 0], [1, 19]],
+        index=["Shown", "Empty", "Hidden"], columns=["A", "B"],
+    )
+    original = distribution.copy(deep=True)
+    background = distribution.mul([2, 3], axis=1) if custom_background else None
+    actual, fractions = cell_type._cal_cell_type_enrichment(
+        distribution, background, niche_cluster_order=["Shown"],
+    )
+    assert capsys.readouterr().err == ""
+    bg = distribution if background is None else background
+    expected = np.log2(distribution.loc[["Shown"]].div(10).div(bg.sum() / bg.to_numpy().sum(), axis=1))
+    pd.testing.assert_frame_equal(actual, expected)
+    pd.testing.assert_series_equal(fractions, distribution.sum(axis=1) / 30)
+    pd.testing.assert_frame_equal(distribution, original)
+
+
+@pytest.mark.parametrize("wrapper", [ANADATA, SCRATCH, SAMPLES])
+def test_enrichment_wrappers_ignore_unselected_empty_clusters(ana, wrapper, capsys):
+    ana.cell_level_niche_cluster_assign["Unselected_empty"] = 0.0
+    result = wrapper(ana, niche_cluster_order=["NicheCluster_1", "NicheCluster_0"])
+    assert result is not None
+    assert "Empty niche cluster(s)" not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("custom_background", [False, True])
@@ -377,3 +424,66 @@ def test_scratch_forwards_all_artist_controls_and_background(ana, distribution, 
         assert captured[name] is value or captured[name] == value
     assert captured["output_file_path"] is None
     assert captured["cell_type_order"] == ["AB"]
+
+
+@pytest.mark.parametrize("annotate_threshold", [0, 1.0, 99])
+def test_only_shown_cells_are_annotated_matching_seaborn_colors(annotate_threshold):
+    """Drawing just the labelled cells must keep seaborn's text, placement and contrast colors."""
+    distribution = pd.DataFrame(
+        [[10., 0., 5., 1.], [0., 8., 0., 2.], [3., 3., 3., 3.], [1., 1., 20., 1.]],
+        index=[f"NicheCluster_{i}" for i in range(4)], columns=list("ABCD"),
+    )
+    fig, axes = BASE(distribution, annotate_threshold=annotate_threshold)
+    labels = [text for text in axes[0].texts if not isinstance(text, mpl.text.Annotation)]
+    drawn = {(round(text.get_position()[0], 6), round(text.get_position()[1], 6)):
+             (text.get_text(), mpl.colors.to_hex(text.get_color())) for text in labels}
+    assert "" not in {text for text, _ in drawn.values()}  # no Text for an unlabelled cell
+
+    # Rebuild what seaborn would have produced for the same mesh, including its own color rule.
+    mesh = axes[0].collections[0]
+    mesh.update_scalarmappable()
+    luminance = relative_luminance(mesh.get_facecolors())
+    log2_fold_change, _ = cell_type._cal_cell_type_enrichment(cell_type_dis_df=distribution)
+    values = log2_fold_change.to_numpy(dtype=float)
+    expected = {}
+    for row in range(values.shape[0]):
+        for column in range(values.shape[1]):
+            if abs(values[row, column]) < annotate_threshold:
+                continue
+            expected[(column + .5, row + .5)] = (
+                cell_type._format_cell_type_enrichment_log2fc(values[row, column]),
+                mpl.colors.to_hex(".15" if luminance[row * values.shape[1] + column] > .408 else "w"),
+            )
+    assert drawn == expected
+    assert all(not text.get_in_layout() for text in labels)  # inside the heatmap, never measured
+    plt.close(fig)
+
+
+def test_annotated_figure_matches_a_full_seaborn_annotation_pixel_for_pixel():
+    """The selective annotation must render exactly like passing every label to seaborn."""
+    distribution = pd.DataFrame(
+        [[6., 0., 2.], [0., 9., 1.], [2., 2., 2.]],
+        index=[f"NicheCluster_{i}" for i in range(3)], columns=list("ABC"),
+    )
+    fig, axes = BASE(distribution, annotate_threshold=1.0)
+    fig.canvas.draw()
+    selective = np.asarray(fig.canvas.buffer_rgba()).copy()
+
+    # Re-annotate the same axes the way seaborn does, for every cell, and compare the rasters.
+    for text in [t for t in axes[0].texts if not isinstance(t, mpl.text.Annotation)]:
+        text.remove()
+    mesh = axes[0].collections[0]
+    mesh.update_scalarmappable()
+    luminance = relative_luminance(mesh.get_facecolors())
+    log2_fold_change, _ = cell_type._cal_cell_type_enrichment(cell_type_dis_df=distribution)
+    values = log2_fold_change.to_numpy(dtype=float)
+    fontsize = 0.8 * cell_type.resolve_fontsize(fontsize=None, key="axes.titlesize")
+    for row in range(values.shape[0]):
+        for column in range(values.shape[1]):
+            label = "" if abs(values[row, column]) < 1.0 else \
+                cell_type._format_cell_type_enrichment_log2fc(values[row, column])
+            axes[0].text(column + .5, row + .5, label, ha="center", va="center", fontsize=fontsize,
+                         color=".15" if luminance[row * values.shape[1] + column] > .408 else "w")
+    fig.canvas.draw()
+    np.testing.assert_array_equal(selective, np.asarray(fig.canvas.buffer_rgba()))
+    plt.close(fig)
