@@ -288,6 +288,7 @@ def _opt_gnn_validate(
 
     # IO
     validate_io_options(options=options, io_options=io_options, optparser=optparser)
+    validate_step_dirs(options=options, steps=("NN",), optparser=optparser)
     # training
     validate_train_options(options=options, optparser=optparser)
     validate_GCN_options(options=options, optparser=optparser)
@@ -380,6 +381,7 @@ def _opt_nt_validate(
 
     # IO
     validate_io_options(options=options, io_options=io_options, optparser=optparser)
+    validate_step_dirs(options=options, steps=("NN", "GNN"), optparser=optparser)
     # niche trajectory
     validate_NT_options(options=options, optparser=optparser)
 
@@ -478,6 +480,7 @@ def _opt_gt_validate(
 
     # IO
     validate_io_options(options=options, io_options=io_options, optparser=optparser)
+    validate_step_dirs(options=options, steps=("NN",), optparser=optparser)
     # training
     validate_train_options(options=options, optparser=optparser)
     validate_GCN_options(options=options, optparser=optparser)

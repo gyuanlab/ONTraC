@@ -3,9 +3,10 @@
 import os
 import sys
 from optparse import OptionGroup, OptionParser, Values
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 from ..log import *
+from ..manifest import check_input_dirs, describe_dir_problems, warn_once
 
 
 class IOOption:
@@ -299,6 +300,11 @@ def validate_io_options(
             if optparser is not None:
                 optparser.print_help()
             sys.exit(1)
+        # an input directory must already exist; creating it would hide a wrong path until a later,
+        # less clear failure
+        elif ioc.get_io_option_attr("NN_dir") == "required" and not os.path.isdir(options.NN_dir):
+            error(f"The niche network directory ({options.NN_dir}) you given for --NN-dir does not exist.")
+            sys.exit(1)
         # overwrite warning
         elif ioc.get_io_option_attr("NN_dir") == "overwrite" and (
             getattr(options, "NN_dir", None) is not None and os.path.isdir(options.NN_dir)
@@ -313,7 +319,7 @@ def validate_io_options(
                 warning(f"The directory ({options.NN_dir}) you given is empty.")
                 options.NN_dir = None
         # create directory
-        else:
+        elif ioc.get_io_option_attr("NN_dir") != "required":
             os.makedirs(options.NN_dir, exist_ok=True)
 
     if ioc.has_io_option("GNN_dir"):
@@ -322,6 +328,11 @@ def validate_io_options(
             error("Please provide a directory for the GNN output.")
             if optparser is not None:
                 optparser.print_help()
+            sys.exit(1)
+        # an input directory must already exist; creating it would hide a wrong path until a later,
+        # less clear failure
+        elif ioc.get_io_option_attr("GNN_dir") == "required" and not os.path.isdir(options.GNN_dir):
+            error(f"The GNN directory ({options.GNN_dir}) you given for --GNN-dir does not exist.")
             sys.exit(1)
         # overwrite warning
         elif ioc.get_io_option_attr("GNN_dir") == "overwrite" and (
@@ -337,7 +348,7 @@ def validate_io_options(
                 warning(f"The directory ({options.GNN_dir}) you given is empty.")
                 options.GNN_dir = None
         # create directory
-        elif getattr(options, "GNN_dir", None) is not None:
+        elif ioc.get_io_option_attr("GNN_dir") != "required" and getattr(options, "GNN_dir", None) is not None:
             os.makedirs(options.GNN_dir, exist_ok=True)
 
     if ioc.has_io_option("NT_dir"):
@@ -350,6 +361,11 @@ def validate_io_options(
             error("Please provide a directory for the NTScore output.")
             if optparser is not None:
                 optparser.print_help()
+            sys.exit(1)
+        # an input directory must already exist; creating it would hide a wrong path until a later,
+        # less clear failure
+        elif ioc.get_io_option_attr("NT_dir") == "required" and not os.path.isdir(options.NT_dir):
+            error(f"The niche trajectory directory ({options.NT_dir}) you given for --NT-dir does not exist.")
             sys.exit(1)
         # overwrite warning
         elif ioc.get_io_option_attr("NT_dir") == "overwrite" and (
@@ -365,7 +381,7 @@ def validate_io_options(
                 warning(f"The directory ({options.NT_dir}) you given is empty.")
                 options.NT_dir = None
         # create directory
-        elif getattr(options, "NT_dir", None) is not None:
+        elif ioc.get_io_option_attr("NT_dir") != "required" and getattr(options, "NT_dir", None) is not None:
             os.makedirs(options.NT_dir, exist_ok=True)
 
     if ioc.has_io_option("input"):
@@ -461,9 +477,7 @@ def validate_io_options(
                 options.deconvoluted_exp_input = None
             elif getattr(options, "deconvoluted_exp_input", None) is not None:
                 if getattr(options, "deconvoluted_ct_composition", None) is None:
-                    error(
-                        message=("To use deconvolution outputs as input, deconvoluted_ct_composition is required.")
-                    )
+                    error(message=("To use deconvolution outputs as input, deconvoluted_ct_composition is required."))
                     if optparser is not None:
                         optparser.print_help()
                     sys.exit(1)
@@ -549,4 +563,47 @@ def write_io_options_memo(options: Values, io_options: Optional[Dict[str, List[s
         info(f"Log file:  {options.log}")
 
 
-__all__ = ["add_IO_options_group", "validate_io_options", "write_io_options_memo"]
+def validate_step_dirs(options: Values, steps: Sequence[str], optparser: Optional[OptionParser] = None) -> None:
+    """Check the upstream directories a command reads before it starts any work.
+
+    Each directory is checked with :func:`ONTraC.manifest.check_step_dir`: its run manifest must
+    show a completed run of the right step, and every file the command needs must have been written
+    by that run and still be on disk. When both the NN and GNN directories are read, a GNN directory
+    trained on a different NN run is reported as a warning.
+
+    Without this check a wrong directory only fails once a step reads its inputs, and the error then
+    names a single missing file instead of the wrong directory.
+
+    Parameters
+    ----------
+    options : Values
+        Options object holding ``NN_dir``/``GNN_dir``/``NT_dir``.
+    steps : Sequence[str]
+        Steps whose output directories are read, e.g. ``('NN',)`` for ONTraC_GNN or
+        ``('NN', 'GNN')`` for ONTraC_NT.
+    optparser : OptionParser, optional
+        OptionParser object (unused; kept for a signature consistent with the other validators).
+
+    Returns
+    -------
+    None
+        Logs warnings; exits with status 1 and logs every problem if any directory is not usable.
+    """
+
+    dirs = {step: getattr(options, f"{step}_dir", None) for step in steps}
+    results, warnings_found = check_input_dirs(dirs)
+    for message in warnings_found:
+        warn_once(message)
+
+    failed = False
+    for result in results.values():
+        if result.ok:
+            continue
+        failed = True
+        for line in describe_dir_problems(result):
+            error(line)
+    if failed:
+        sys.exit(1)
+
+
+__all__ = ["add_IO_options_group", "validate_io_options", "validate_step_dirs", "write_io_options_memo"]
