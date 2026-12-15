@@ -1,49 +1,38 @@
 # Change log
 
-## [2.1.3] - XXXX-XXXX-XX
+## [2.1.3] - 2026-Dec-15
 
 Added:
 
-- `plot_cell_type_enrichment_in_niche_clusters` to show the log2 cell type enrichment of each niche cluster against a background composition, and its `_from_anadata` and `_by_sample_from_anadata` variants
-- `cell_type_merge_dict` in the base, AnaData and per-sample enrichment plots to sum original cell-type abundances in both foreground and background before calculating enrichment. Unmapped types remain hidden denominator inputs; `cell_type_order` selects merged group names
-- `plot_cell_type_enrichment_in_niche_clusters_from_scratch` for custom categorical annotations or wide cell-type counts/fractions and hard/soft cluster memberships. Align inputs by observation ID, silently ignore extra IDs and independently fall back to stored assignments or annotations. No NT scores, NN weights or coordinate files are required
-- `resolve_fontsize`, `text_width`, `text_height` and `select_and_order` helpers in `analysis.utils`, and `cal_nc_order_from_anadata` in `analysis.niche_cluster`
-- `AnaData.cell_type_coding_df` to load and cache cell-type coding with observation IDs and cell-type names
-- `cell_type_merge_dict` in the AnaData composition violin, KDE and histogram wrappers to combine original cell types into named groups, including anchor-cell/spot counts in the violin count panel. Unknown members warn and are ignored; invalid mappings, overlapping groups and conflicting names are rejected
-- `plot_violin_cell_type_composition_along_NT_score_from_scratch` and matching KDE/histogram APIs to rebuild composition from saved NN niche weights with supplied NT scores and custom categorical annotations or wide cell-type counts/fractions. Select score and annotation columns with `value_col` and `annotation_col`; custom recomputation uses sample-filtered metadata IDs and does not require coordinate files. Metadata must retain the original within-sample NN observation order
-- `cut` in the composition violin function and its AnaData/scratch wrappers. The default `cut=0` trims each type's outlines, fills and baseline to the NT-score range of retained observations with positive composition; positive values extend by that type's weighted KDE bandwidth. Exact endpoints and singleton/identical-score supports are handled without changing composition denominators or anchor counts
-- Regression tests for cell- and spot-level composition plots, input preparation, ordering, merged groups, scratch plotting, independent AnaData fallbacks, artist keyword arguments and saved outputs; enrichment tests cover merged foreground/background abundances, custom inputs, sample backgrounds and figure layout
-- Run manifests: `ONTraC_NN`, `ONTraC_GNN` and `ONTraC_NT` (and the combined commands) write `ontrac_<step>_manifest.yaml` into their output directory, recording the ONTraC version, command, parameters, upstream directories with their run ids, and every file the step wrote with its size. The status is `running` until the step ends as `completed` or `failed`
-- `ONTraC_GNN`, `ONTraC_GT` and `ONTraC_NT` check `--NN-dir`/`--GNN-dir` before starting: the run must have completed, its outputs must be unchanged and every needed file must be present. Version differences and a GNN directory trained on another NN run are warnings; directories from older ONTraC without a manifest only get a file-existence check
-- The step functions `gnn` and `niche_trajectory_construct` run the same check when called directly from Python and raise `StepDirError` (a `ValueError` subclass) before creating any output
+- `plot_cell_type_enrichment_in_niche_clusters` (with `_from_anadata`, `_by_sample_from_anadata` and `_from_scratch` variants) to plot log2 cell type enrichment of each niche cluster against a background composition
+- `_from_scratch` variants of the composition violin, KDE and histogram plots, which rebuild composition from saved NN weights with custom NT scores and cell type annotations
+- `cell_type_merge_dict` in the enrichment and composition plots to combine cell types into named groups
+- `cut` in the composition violin plots to trim each cell type's outline to the NT score range it covers (default `cut=0`)
+- `AnaData.cell_type_coding_df`, `cal_nc_order_from_anadata` and the `resolve_fontsize`, `text_width`, `text_height` and `select_and_order` helpers in `analysis.utils`
+- Run manifests: `ONTraC_NN`, `ONTraC_GNN` and `ONTraC_NT` write `ontrac_<step>_manifest.yaml` to their output directory, recording the version, parameters, upstream runs, output files and run status
+- `ONTraC_GNN`, `ONTraC_GT`, `ONTraC_NT` and the `gnn`/`niche_trajectory_construct` functions check `--NN-dir`/`--GNN-dir` before starting and stop if the upstream run is incomplete, changed or missing files (`StepDirError` from Python)
+- Regression tests for composition and enrichment plots and run manifests
 
 Changed:
 
-- Reuse the helpers above across the analysis plotting functions instead of repeating the cell type distribution and niche cluster ordering code in each of them
-- Refactor the base composition violin, KDE and histogram functions to accept separate, prevalidated `ct_composition_df` and `NT_score_df` tables. The violin also takes a `cell_types_counts_df` table with a `count` column. Data validation, cleaning and alignment now belong to the AnaData wrappers and shared preparation helpers
-- Use `cell_type_order` as the single display-subset and ordering control. Keep `order` and `show_categories` as keyword-only deprecated aliases in the AnaData wrappers, with priority `cell_type_order` > `order` > `show_categories`; remove these aliases and `cell_types` from the base composition plot signatures
-- Use `Niche_NTScore` for AnaData composition plots and match KDE/histogram x-axis labels to the selected score column
-- Expand private cell-type analysis helper docstrings with parameter, return-value and processing details
-- Merged composition plots use new group names for `cell_type_order` and `palette`, and violin plots also use them for `violin_width_scale`. Unmapped original types stay hidden but contribute to denominators; KDE and histogram plots include them in gray `others` unless `renormalize_shown=True`. KDE/histogram merging does not require violin count data, and `cell_type_merge_dict=None` preserves existing behavior
-- Place `cell_type_merge_dict` immediately after `cell_type_order` in the three AnaData composition plot wrappers. Only `ana_data` and `cell_type_order` accept positional arguments; all remaining plot controls are keyword-only
-- The scratch APIs independently fall back to `ana_data.NT_score` when `NTScore_df=None` and warn before using stored composition when `cell_type_annotation_df=None`. Both parameters default to None. Align supplied data by observation ID, silently ignore extra IDs, and exclude invalid scores only as plotted centers while retaining annotated neighbors. Custom annotations must cover all NN observations; violin bars use retained-anchor counts, and stored-composition KDE/histogram plots do not require count data
-- Place `cut` immediately after `grid_size` in all three composition violin APIs, and `x_grid` immediately after `grid_size` in the private composition-density helper. Subsequent base-function/helper controls are keyword-only; AnaData/scratch wrapper positional arguments remain unchanged. Update docstrings and regression tests for parameter ordering, support boundaries, bandwidth extensions, filtering, merges, scratch reconstruction and transparent outputs
-- Place `cell_type_merge_dict` immediately after `cell_type_order` in the base, AnaData and per-sample enrichment APIs, with remaining plot controls keyword-only. Share merge validation with composition plotting and retain original cell-type columns in saved distribution tables
-- Speed up the cell type distribution in niche clusters, the cost of which dominates the enrichment and distribution plots on large datasets. Aggregate categorical cell-type labels with one `np.bincount` per niche cluster instead of building an observations-by-cell-types one-hot matrix and multiplying it, select observation IDs instead of copying every metadata column, skip the per-column `pd.to_numeric` pass for tables that are already numeric, skip realignment and the ID lookup when the index already matches, validate weights and abundances with `min`/`max` reductions instead of full boolean temporaries, and group sample IDs once in the per-sample wrapper. `plot_cell_type_enrichment_in_niche_clusters_from_anadata` runs about 3x faster and its categorical aggregation about 8x faster at 500,000 cells, 10 niche clusters and 40 cell types, and the one-hot matrix is no longer allocated. Results, warnings and raised errors are unchanged
-- Annotate only the enrichment heatmap cells that show a label, instead of letting seaborn attach one `Text` per cell and measure every one of them in each layout pass. Cell labels keep seaborn's own contrast rule through a local `_relative_luminance`, are excluded from tight-bounding-box passes because they sit inside the heatmap axes, and `_fit_cell_type_enrichment_figure` no longer forces an extra full draw before measuring. An 80 x 300 heatmap renders about 3x faster with the same figure size, axes positions and rendered output
-- Report duplicate cell-type names in `cell_type_code.csv` as a `ValueError` naming unique, non-missing IDs and column names, instead of letting the underlying `pd.Categorical` category check surface its own message
+- `cell_type_order` is now the single control for which cell types are shown and in what order; `order` and `show_categories` remain as deprecated keyword-only aliases in the AnaData wrappers
+- The base composition plot functions take prevalidated `ct_composition_df`, `NT_score_df` and `cell_types_counts_df` tables; validation and alignment move to the AnaData wrappers
+- AnaData composition plots use `Niche_NTScore`, and KDE/histogram x-axis labels follow the selected score column
+- Plot controls after `cell_type_order`, `cell_type_merge_dict` and `cut` are keyword-only
+- Faster enrichment plots: cell type aggregation is about 8x faster and `plot_cell_type_enrichment_in_niche_clusters_from_anadata` about 3x faster on large datasets; large enrichment heatmaps render about 3x faster. Output is unchanged
+- Duplicate cell type names in `cell_type_code.csv` now raise a clear `ValueError`
 
 Fixed:
 
-- Respect `niche_cluster_order` when warning about empty niche clusters in enrichment plots. Drop unselected empty clusters silently while retaining warnings for requested empty clusters, the full enrichment background and cluster-size fractions
-- handle None output path in `plot_niche_cluster_connectivity_bysample_from_anadata`
-- Align composition and NT-score tables by observation ID and exclude missing, non-numeric and infinite NT scores before plotting or calculating count bars
-- Calculate violin count bars from metadata cell-type counts for cell-level data and coding-table sums for spot-level data, using only observations with valid NT scores
-- Preserve hidden cell types in composition denominators; KDE and histogram plots group them as gray `others` unless `renormalize_shown=True`
-- Skip unusable composition inputs with warnings and keep the analysis pipeline working when violin count data are unavailable
-- Preserve niche-cluster assignment names and align anchor annotations by ID when aggregating enrichment abundances; use stored cell-type coding for spot-level data instead of dominant labels
-- Keep absent merged groups at the depleted end of the enrichment color scale and automatically fit headers, tick labels and colorbars when only one or two groups are displayed
-- A mistyped required input directory (`--NN-dir`, `--GNN-dir`, `--NT-dir`) is rejected instead of being created as an empty directory, and a missing meta data file now names the likely wrong `--NN-dir`
+- Empty-niche warnings in enrichment plots respect `niche_cluster_order`
+- Handle a None output path in `plot_niche_cluster_connectivity_bysample_from_anadata`
+- Align composition, NT score and annotation tables by observation ID, and drop missing or invalid NT scores before plotting
+- Violin count bars use the correct cell counts (cell-level) or coding sums (spot-level)
+- Hidden cell types stay in composition denominators; KDE and histogram plots show them as gray `others` unless `renormalize_shown=True`
+- Composition plots skip unusable inputs with a warning instead of breaking the analysis pipeline
+- Spot-level enrichment uses stored cell type coding instead of dominant labels
+- Enrichment heatmaps keep absent merged groups at the depleted end of the color scale and fit layouts with only one or two groups
+- A mistyped `--NN-dir`, `--GNN-dir` or `--NT-dir` is rejected instead of being created as an empty directory
 
 ## [2.1.2] - 2026-July-27
 
