@@ -41,7 +41,7 @@ def _nn_files(samples=("S1", "S2")):
 def _write(directory: Path, files):
     directory.mkdir(parents=True, exist_ok=True)
     for name, content in files.items():
-        (directory / name).write_text(content)
+        (directory / name).write_text(content, newline="")  # keep on-disk sizes equal to len(content) on Windows
 
 
 def _run_nn(nn_dir: Path, files=None, options=None):
