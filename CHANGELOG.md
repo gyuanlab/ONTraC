@@ -97,6 +97,14 @@ Changed:
 
 - Replace visualization tools "cell type along trajectory" with "cell type composition laong trajectory"
 
+## [2.0.10] - 2026-Oct-25
+
+Fixed:
+
+- Raw gene-by-spot counts can be deconvolved without kernel adjustment; Python only reads the cell-type expression output when requested.
+- Omitting the optional cell-type expression output no longer creates a file named `NA` in the R step.
+- STdeconvolve failures now stop preprocessing immediately, and Rscript arguments preserve paths containing spaces.
+
 ## [2.0.9.post1] - 2026-Apr-22
 
 Fixed:

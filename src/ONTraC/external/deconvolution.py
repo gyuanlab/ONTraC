@@ -17,16 +17,22 @@ def apply_STdeconvolve(
     ----------
     NN_dir :
         Niche network directory.
-    pd.DataFram :
-        Expression dataFrame.  #spot x #gene
+    exp_df :
+        Raw expression DataFrame.  #gene x #spot
     ct_num :
         Number of cell types.
     gen_ct_embedding :
-        Generate cell type embedding or not.
+        Generate the cell type expression file used for kernel adjustment.
+        When False, only the spot-by-cell-type composition file is required.
 
     Returns
     -------
-    Deconvoluted expression DataFrame.  #spot x #cell_type"""
+    Deconvoluted composition DataFrame.  #spot x #cell_type
+
+    Raises
+    ------
+    subprocess.CalledProcessError
+        If STdeconvolve exits unsuccessfully."""
 
     # save expression matrix in csv format
     exp_matrix_file = f"{NN_dir}/filtered_spot_exp.csv.gz"
@@ -36,29 +42,17 @@ def apply_STdeconvolve(
     ct_x_gene_file = "celltype_x_gene_deconvolution.csv"
 
     with resources.path("ONTraC.external", "STdeconvolve.R") as stdeconvolve_script_path:
-        try:
-            stdeconvolve_script_path_str = str(stdeconvolve_script_path)
-            if gen_ct_embedding:
-                cmd = (
-                    f"Rscript {stdeconvolve_script_path_str} {exp_matrix_file} "
-                    f"{ct_num} {str(NN_dir)} {spot_x_cell_type_file} {ct_x_gene_file}"
-                )
-                subprocess.run(
-                    cmd,
-                    shell=True,
-                )
-            else:
-                cmd = (
-                    f"Rscript {stdeconvolve_script_path_str} {exp_matrix_file} "
-                    f"{ct_num} {str(NN_dir)} {spot_x_cell_type_file}"
-                )
-                subprocess.run(
-                    cmd,
-                    shell=True,
-                )
-        except subprocess.CalledProcessError as e:
-            print("Error in running R script:", e)
-            print("R script stderr:", e.stderr)
+        cmd = [
+            "Rscript",
+            str(stdeconvolve_script_path),
+            exp_matrix_file,
+            str(ct_num),
+            str(NN_dir),
+            spot_x_cell_type_file,
+        ]
+        if gen_ct_embedding:
+            cmd.append(ct_x_gene_file)
+        subprocess.run(cmd, check=True)
 
     # handle deconvoluted results
     # 1) The first output column from STdeconvolve is missing a header
@@ -69,9 +63,10 @@ def apply_STdeconvolve(
     spot_x_cell_type_df.to_csv(
         Path(NN_dir).joinpath(spot_x_cell_type_file), index=True, header=True, index_label="Spot_ID"
     )
-    # SECTION: Normalize ct_x_gene_file output
-    ct_x_gene_df = pd.read_csv(Path(NN_dir).joinpath(ct_x_gene_file))
-    ct_x_gene_df.to_csv(Path(NN_dir).joinpath(ct_x_gene_file), index=True, header=True, index_label="Cell_Type")
+    # SECTION: Normalize the optional cell type expression output
+    if gen_ct_embedding:
+        ct_x_gene_df = pd.read_csv(Path(NN_dir).joinpath(ct_x_gene_file))
+        ct_x_gene_df.to_csv(Path(NN_dir).joinpath(ct_x_gene_file), index=True, header=True, index_label="Cell_Type")
 
     # load deconvoluted cell type composition data
     ct_coding_df = pd.read_csv(Path(NN_dir).joinpath(spot_x_cell_type_file), index_col=0)
